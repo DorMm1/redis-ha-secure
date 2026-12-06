@@ -1,15 +1,28 @@
 {{- $full := include "redis-ha-secure.redisFullname" . -}}
 {{- $sub := index .Values "redis-ha" -}}
+{{- $base := include "redis-ha-secure.vaultBase" . -}}
+{{- $prefix := include "redis-ha-secure.vaultRolePrefix" . -}}
 redis-ha-secure {{ .Chart.Version }} (redis-ha {{ (index .Chart.Dependencies 0).Version }}, Redis {{ $sub.image.tag }})
-ACL phase: {{ .Values.acl.phase }}{{ if eq (int .Values.acl.phase) 2 }} (default demoted: {{ .Values.acl.phase2.demoteDefault }}){{ end }}
-Catalog users: {{ len .Values.aclUsers }}
+Credentials: Vault {{ .Values.vault.address }}, KV v2 {{ .Values.vault.kv.mount }}/{{ $base }} (no Kubernetes Secrets)
+Delivery    : Vault Agent Injector (vault.hashicorp.com/* annotations, agent ConfigMap {{ .Values.vault.agent.configMapName }})
+Vault roles : {{ $prefix }}-{build,redis,ops{{ if .Values.dr.backup.enabled }},backup{{ end }},clients}
+Catalog users: {{ len (include "redis-ha-secure.appUsers" . | fromJsonArray) }} static
+{{- with (include "redis-ha-secure.projectUsers" . | fromJson).dynamic }}
+Dynamic     : {{ range . }}{{ .prefix }}-<ID>/{{ .service }}-<ID> {{ end }}
+              users follow the live namespaces; after creating/deleting one, run:
+              kubectl -n {{ $.Release.Namespace }} create job --from=cronjob/{{ include "redis-ha-secure.fullname" $ }}-acl-sync <name>
+              and wait for it to complete (credentials in Vault + ACLs loaded on every node)
+{{- end }}
 
-Sentinel-aware clients:
-  master name : {{ include "redis-ha-secure.masterGroupName" . }}
-  sentinels   : {{ range $i := until (int $sub.replicas) }}{{ $full }}-announce-{{ $i }}.{{ $.Release.Namespace }}.svc:{{ $sub.sentinel.port }} {{ end }}
-  credentials : Secret redis-acl-<serviceAccount> in each workload namespace (keys username/password)
+Clients (each workload reads its own credentials with its own ServiceAccount):
+  vault role  : {{ $prefix }}-clients   (auth/{{ .Values.vault.auth.mount }})
+  vault path  : {{ .Values.vault.kv.mount }}/{{ $base }}/clients/<namespace>/<serviceAccount>
+                keys: username, password{{ if $sub.haproxy.enabled }}, redis-address, host, port{{ else }}, sentinel-master-name, sentinel-addresses{{ end }}
 {{- if $sub.haproxy.enabled }}
   haproxy     : {{ $full }}-haproxy.{{ .Release.Namespace }}.svc:{{ $sub.haproxy.servicePort }}
+{{- else }}
+  master name : {{ include "redis-ha-secure.masterGroupName" . }}
+  sentinels   : {{ range $i := until (int $sub.replicas) }}{{ $full }}-announce-{{ $i }}.{{ $.Release.Namespace }}.svc:{{ $sub.sentinel.port }} {{ end }}
 {{- end }}
 
 ACL reload Job logs:

@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 # =============================================================================
 # redis-ha-secure interactive demo.
-#   demo/run-demo.sh up                 install/upgrade the demo chart, open the dashboard port-forward
+#   demo/run-demo.sh up                 start a dev Vault, install/upgrade the demo chart, open the dashboard port-forward
 #   demo/run-demo.sh tour               guided walkthrough (pauses between scenes; AUTO=1 = no pauses,
 #                                       exits non-zero if any check fails, usable as an e2e test)
 #   demo/run-demo.sh dashboard          only the port-forward (http://localhost:$DEMO_PORT)
 #   demo/run-demo.sh restore [id]       rebuild Redis from a backup (default: LATEST), in place
 #   demo/run-demo.sh down               uninstall the demo and delete its namespace
-# Env: KUBE_CONTEXT, NS (redis-demo), RELEASE (demo), DEMO_PORT (8088), DEMO_VALUES (extra values file)
+# Env: KUBE_CONTEXT, NS (redis-demo), RELEASE (demo), DEMO_PORT (8088), DEMO_VALUES (extra values file),
+#      GITOPS_DIR (../keycloak-operator/keycloak-config-gitops), PROJECT_FILES ("redis-demo.yaml")
+# The demo identities come from the GitOps project files that also drive Keycloak: each one
+# is nested under the umbrella's redis-ha-secure: key (a subchart only sees its own key).
 # Needs: kubectl, helm, curl, python (or python3). On Windows run it from Git Bash.
 # =============================================================================
 set -uo pipefail
@@ -20,8 +23,17 @@ RELEASE=${RELEASE:-demo}
 FULL=$RELEASE-redis-ha
 PORT=${DEMO_PORT:-8088}
 AUTO=${AUTO:-0}
+GITOPS_DIR=${GITOPS_DIR:-$ROOT/../keycloak-operator/keycloak-config-gitops}
+PROJECT_FILES=${PROJECT_FILES:-redis-demo.yaml}
 VALUES=()
 [ -n "${DEMO_VALUES:-}" ] && VALUES=(-f "$DEMO_VALUES")
+PROJ_TMP=$(mktemp -d)
+command -v cygpath >/dev/null 2>&1 && PROJ_TMP=$(cygpath -m "$PROJ_TMP") # native helm.exe on Git Bash
+for f in $PROJECT_FILES; do
+  [ -f "$GITOPS_DIR/$f" ] || { echo "GitOps project file $GITOPS_DIR/$f not found (set GITOPS_DIR / PROJECT_FILES)"; exit 1; }
+  { echo "redis-ha-secure:"; sed -e 's/\r$//' -e 's/^/  /' "$GITOPS_DIR/$f"; } >"$PROJ_TMP/$f"
+  VALUES+=(-f "$PROJ_TMP/$f")
+done
 PY=$(command -v python3 || command -v python)
 if [ -n "${KUBE_CONTEXT:-}" ]; then
   kubectl() { command kubectl --context "$KUBE_CONTEXT" "$@"; }
@@ -35,6 +47,7 @@ ok() { PASS=$((PASS + 1)); printf '   \033[32mPASS\033[0m %s\n' "$*"; }
 bad() { FAIL=$((FAIL + 1)); printf '   \033[31mFAIL\033[0m %s\n' "$*"; }
 pause() { if [ "$AUTO" = 1 ]; then sleep "${1:-2}"; else read -rp $'\n   \033[2m[Enter] next scene\033[0m ' _ </dev/tty; fi; }
 cleanup() {
+  rm -rf "${PROJ_TMP:-/nonexistent}"
   [ -n "$PF" ] || return 0
   # Git Bash: `kill` does not reach the native kubectl.exe behind the MSYS pid; stop it by its Windows pid
   local w
@@ -90,8 +103,33 @@ acl() { # <identity> <expect-regex> <command...>
   if printf '%s' "$reply" | grep -qE "$want"; then ok "$(printf '%-15s %-34s -> %s' "$who" "$*" "$reply")"; else bad "$(printf '%-15s %-34s -> %s (expected /%s/)' "$who" "$*" "$reply" "$want")"; fi
 }
 
+# Throw-away Vault (dev mode) + the demo-only roles. Credentials never touch a Kubernetes
+# Secret: redis-ha-secure generates them in Vault, every workload reads its own.
+vault_setup() {
+  local p="redis-ha-secure-$NS-$RELEASE" d="secret/data/redis-ha-secure/$NS/$RELEASE" kv="secret/redis-ha-secure/$NS/$RELEASE"
+  NS=$NS RELEASE=$RELEASE "$ROOT/scripts/ci/vault-dev.sh" "$NS/$RELEASE" >/dev/null || { echo "Vault setup failed"; return 1; }
+  vexec() { kubectl -n "${VAULT_NS:-vault}" exec -i deploy/vault -- "$@"; }
+  # dashboard: acl-admin + the demo apps' credentials; store: the S3 access key
+  printf 'path "%s/infra/acl-admin" { capabilities = ["read"] }\npath "%s/clients/%s/*" { capabilities = ["read"] }\n' "$d" "$d" "$NS" \
+    | vexec vault policy write "$p-demo-dashboard" - >/dev/null
+  printf 'path "%s/dr-storage" { capabilities = ["read"] }\n' "$d" | vexec vault policy write "$p-demo-store" - >/dev/null
+  vexec vault write "auth/kubernetes/role/$p-demo-dashboard" bound_service_account_names=redis-demo-dashboard \
+    bound_service_account_namespaces="$NS" token_policies="$p-demo-dashboard" token_ttl=1h >/dev/null
+  vexec vault write "auth/kubernetes/role/$p-demo-store" bound_service_account_names=redis-demo-store \
+    bound_service_account_namespaces="$NS" token_policies="$p-demo-store" token_ttl=1h >/dev/null
+  if ! vexec vault kv get "$kv/dr-storage" >/dev/null 2>&1; then
+    local ak sk
+    ak="demo$(head -c 64 /dev/urandom | tr -dc 'a-z0-9' | head -c 12)"
+    sk=$(head -c 96 /dev/urandom | tr -dc 'A-Za-z0-9' | head -c 40)
+    printf '{"RCLONE_CONFIG_S3_TYPE":"s3","RCLONE_CONFIG_S3_PROVIDER":"Other","RCLONE_CONFIG_S3_ENDPOINT":"http://redis-demo-store.%s.svc:8080","RCLONE_CONFIG_S3_ACCESS_KEY_ID":"%s","RCLONE_CONFIG_S3_SECRET_ACCESS_KEY":"%s"}' "$NS" "$ak" "$sk" \
+      | vexec vault kv put "$kv/dr-storage" - >/dev/null
+  fi
+  note "Vault ready: dev server in namespace vault, release roles bootstrapped (vault/bootstrap.sh)"
+}
+
 cmd_up() {
   say "Installing redis-ha-demo (release $RELEASE, namespace $NS). First install takes a few minutes."
+  vault_setup || exit 1
   helm dependency build "$CHART" >/dev/null || exit 1
   helm upgrade --install "$RELEASE" "$CHART" -n "$NS" --create-namespace "${VALUES[@]}" --wait --timeout 20m || exit 1
   kubectl -n "$NS" rollout status deploy/redis-demo-dashboard --timeout=180s >/dev/null
@@ -138,7 +176,7 @@ cmd_tour() {
   say "Scene 1: topology"
   wait_until 300 "cluster healthy" healthy
   topology
-  note "Every node is read directly as acl-admin. The ACL digest is identical on all nodes: one users.acl Secret, ACL LOAD everywhere."
+  note "Every node is read directly as acl-admin. The ACL digest is identical on all nodes: one users.acl in Vault, rendered by Vault Agent in every pod, ACL LOAD everywhere."
   pause
 
   say "Scene 2: identity = ServiceAccount = ACL user (least privilege)"
@@ -152,7 +190,8 @@ cmd_tour() {
   acl report-reader 'NOPERM' EVAL 'return 1' 0
   acl default 'NOPERM' GET orders:seq
   acl wrong-password 'WRONGPASS' PING
-  acl anonymous 'NOAUTH' PING
+  acl anonymous 'PONG' PING
+  acl anonymous 'NOPERM' GET orders:seq
   local v
   v=$(st | j 'd["apps"]["intruder"].get("extra",{}).get("last_attempt",{}).get("verdict","-")')
   if printf '%s' "$v" | grep -q blocked; then ok "intruder (no catalog entry): $v"; else bad "intruder: $v"; fi
@@ -210,6 +249,8 @@ cmd_tour() {
 }
 
 cmd_down() {
+  # dynamic instances created from the dashboard (their Vault paths go with the dev Vault / release)
+  kubectl delete namespace -l redis-demo/dynamic-instance=true --wait=false >/dev/null 2>&1
   helm uninstall "$RELEASE" -n "$NS" --wait >/dev/null 2>&1
   kubectl delete namespace "$NS" --wait=true --timeout=300s
 }

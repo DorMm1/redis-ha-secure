@@ -26,7 +26,7 @@ rules:
     verbs: ["get", "delete"]
   - apiGroups: ["batch"]
     resources: ["cronjobs"]
-    resourceNames: ["{{ $full }}-dr-backup"]
+    resourceNames: ["{{ $full }}-dr-backup", "{{ $full }}-acl-sync"]
     verbs: ["get"]
   - apiGroups: ["batch"]
     resources: ["jobs"]
@@ -46,6 +46,57 @@ subjects:
   - kind: ServiceAccount
     name: redis-demo-dashboard
     namespace: {{ .Release.Namespace }}
+{{- $dynamic := include "demo.dynamic" . | fromJsonArray }}
+{{- if $dynamic }}
+---
+# DEMO ONLY: the dashboard plays the platform's deployment app for the dynamic namespaces
+# (projects.*.dynamicNamespaces): create <prefix>-<ID>, run acl-sync, deploy, delete.
+# Namespace/pod creation cannot be limited to a name prefix with RBAC, so in production this
+# belongs to the deployer's own identity, never to a dashboard.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ .Release.Namespace }}-redis-demo-deployer
+  labels: {{- include "demo.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["get", "list", "create", "delete"]
+  - apiGroups: [""]
+    resources: ["serviceaccounts", "configmaps", "pods"]
+    verbs: ["get", "list", "create", "delete"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ .Release.Namespace }}-redis-demo-deployer
+  labels: {{- include "demo.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ .Release.Namespace }}-redis-demo-deployer
+subjects:
+  - kind: ServiceAccount
+    name: redis-demo-dashboard
+    namespace: {{ .Release.Namespace }}
+{{- end }}
+{{- /* Pod template of a dynamic instance: same Vault Agent wiring as the static apps, with
+       __NS__ / __SA__ filled in by the dashboard. */}}
+{{- $creds := list }}
+{{- range $k := list "username" "password" "redis-address" }}
+{{- $creds = append $creds (dict "dest" (printf "/creds/%s" $k) "rel" (printf "clients/__NS__/__SA__") "key" $k) }}
+{{- end }}
+{{- $instance := dict
+      "image" .Values.demo.pythonImage
+      "annotations" (merge (include "demo.vaultAnnotations" (dict "root" . "name" "__SA__") | fromYaml) .Values.demo.podAnnotations)
+      "agentConfig" (include "demo.vaultAgentConfig" (dict "root" . "role" (printf "%s-clients" (include "demo.rolePrefix" .)) "templates" $creds))
+      "podSecurityContext" (include "demo.podSecurityContext" . | fromYaml)
+      "containerSecurityContext" (include "demo.containerSecurityContext" . | fromYaml)
+      "resources" .Values.demo.resources
+      "vaultResources" .Values.demo.vaultAgent.resources }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -67,6 +118,8 @@ spec:
       annotations:
         checksum/code: {{ printf "%s%s%s" (.Files.Get "files/dashboard.py") (.Files.Get "files/index.html") (.Files.Get "files/resp.py") | sha256sum | trunc 16 }}
         {{- toYaml .Values.demo.podAnnotations | nindent 8 }}
+        # acl-admin + the demo apps' credentials from Vault (role <prefix>-demo-dashboard).
+        {{- include "demo.vaultAnnotations" (dict "root" . "name" "dashboard") | nindent 8 }}
     spec:
       serviceAccountName: redis-demo-dashboard
       automountServiceAccountToken: true
@@ -87,6 +140,11 @@ spec:
             # dr.storage.remote "s3:<bucket>/<path>" -> "<bucket>/<path>" on the browse endpoint
             - { name: DR_PREFIX, value: {{ regexReplaceAll "^[^:]*:" $sec.dr.storage.remote "" | quote }} }
             - { name: BACKUP_CRONJOB, value: "{{ $full }}-dr-backup" }
+            - { name: SYNC_CRONJOB, value: "{{ $full }}-acl-sync" }
+            # GitOps dynamic namespaces [{prefix, service, project}] + the instance pod template
+            - { name: DYNAMIC, value: {{ $dynamic | toJson | quote }} }
+            - { name: INSTANCE_TEMPLATE, value: {{ $instance | toJson | quote }} }
+            - { name: USERNAME_PREFIX, value: {{ $sec.acl.usernamePrefix | quote }} }
             - name: APPS
               value: {{ dict "orders-api" (printf "http://orders-api.%s.svc:8080/stats" .Release.Namespace) "report-reader" (printf "http://report-reader.%s.svc:8080/stats" .Release.Namespace) "intruder" (printf "http://intruder.%s.svc:8080/stats" .Release.Namespace) | toJson | quote }}
           ports: [{ name: http, containerPort: 8080 }]
@@ -97,22 +155,10 @@ spec:
           securityContext: {{- include "demo.containerSecurityContext" . | nindent 12 }}
           volumeMounts:
             - { name: code, mountPath: /app, readOnly: true }
-            - { name: infra, mountPath: /infra, readOnly: true }
-            - { name: orders-api, mountPath: /creds/orders-api, readOnly: true }
-            - { name: report-reader, mountPath: /creds/report-reader, readOnly: true }
       volumes:
         - name: code
           configMap: { name: redis-demo-code }
-        - name: infra
-          secret:
-            secretName: {{ $sec.infraCredentials.secretName | default "redis-ha-infra-credentials" }}
-            items:
-              - { key: acl-admin-password, path: acl-admin-password }
-              - { key: default-password, path: default-password }
-        - name: orders-api
-          secret: { secretName: redis-acl-orders-api }
-        - name: report-reader
-          secret: { secretName: redis-acl-report-reader }
+        {{- include "demo.vaultVolumes" . | nindent 8 }}
 ---
 apiVersion: v1
 kind: Service

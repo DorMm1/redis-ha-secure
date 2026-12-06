@@ -1,0 +1,151 @@
+{{- /* Not during step 1 of the upgrade from 1.x (values-vault-migration.yaml): the deploys drive that window. */ -}}
+{{- if and .Values.acl.sync.enabled (not (index .Values "redis-ha").auth) }}
+{{- $full := include "redis-ha-secure.fullname" . }}
+{{- $sa := printf "%s-acl-sync" $full }}
+{{- $apply := printf "%s-acl-apply" $full }}
+# =============================================================================
+# acl-sync: applies Vault-side changes without a deploy (password rotation, a password
+# pre-provisioned in Vault, a deleted infra password) and follows the dynamic namespaces
+# (projects.*.dynamicNamespaces) as they are created and deleted.
+#   acl-sync  (this CronJob): the ACL build step only (Vault login as <prefix>-build). When
+#             the rendered revision changed, it starts a Job from the acl-apply CronJob and
+#             waits for it: a completed acl-sync Job means "loaded on every node".
+#   acl-apply (suspended CronJob, used as a Job template): injected vault-agent-init renders
+#             the NEW revision -> wait-for-mount -> acl-reload (same as the deploy hook).
+# Two pods because an injected init agent can only run first or last: it must render AFTER
+# the build step wrote the new revision. The static catalog only changes with a deploy.
+# Deployers of dynamic namespaces: kubectl create job --from=cronjob/<fullname>-acl-sync <name>
+# after creating the namespace (and after deleting it), then wait for the Job to complete.
+# Concurrent runs are safe: revisions are written with check-and-set (a loser rebuilds) and
+# never while an acl-apply Job is running.
+# =============================================================================
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $sa }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "redis-ha-secure.labels" . | nindent 4 }}
+automountServiceAccountToken: false
+---
+# Start a Job from the acl-apply CronJob (`create` cannot be restricted by name) and wait
+# for the acl-apply Jobs (list/get).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $sa }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "redis-ha-secure.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["batch"]
+    resources: ["cronjobs"]
+    resourceNames: [{{ $apply | quote }}]
+    verbs: ["get"]
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["create", "get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $sa }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "redis-ha-secure.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $sa }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $sa }}
+    namespace: {{ .Release.Namespace }}
+{{- include "redis-ha-secure.buildDynamicRbac" (dict "root" . "sa" $sa) }}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ $full }}-acl-sync
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "redis-ha-secure.labels" . | nindent 4 }}
+    app.kubernetes.io/component: acl-sync
+spec:
+  schedule: {{ .Values.acl.sync.schedule | quote }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    metadata:
+      labels:
+        app.kubernetes.io/component: acl-sync
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: {{ .Values.jobs.activeDeadlineSeconds }}
+      ttlSecondsAfterFinished: {{ .Values.jobs.ttlSecondsAfterFinished }}
+      template:
+        metadata:
+          labels: {{- include "redis-ha-secure.labels" . | nindent 12 }}
+            app.kubernetes.io/component: acl-sync
+          annotations:
+            # Talks only to Vault and the Kubernetes API.
+            linkerd.io/inject: disabled
+        spec:
+          serviceAccountName: {{ $sa }}
+          automountServiceAccountToken: false
+          restartPolicy: Never
+          securityContext: {{- toYaml .Values.jobs.podSecurityContext | nindent 12 }}
+          {{- with .Values.jobs.nodeSelector }}
+          nodeSelector: {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.jobs.tolerations }}
+          tolerations: {{- toYaml . | nindent 12 }}
+          {{- end }}
+          containers:
+            {{- include "redis-ha-secure.buildContainer" (dict "root" . "legacyImport" false "catalogMount" "scripts" "applyCronJob" $apply) | nindent 12 }}
+          volumes:
+            - name: scripts
+              configMap:
+                name: {{ $full }}-acl-scripts
+            - name: work
+              emptyDir: { medium: Memory, sizeLimit: 16Mi }
+            - name: tmp
+              emptyDir: { sizeLimit: 64Mi }
+            - name: token
+              projected:
+                sources:
+                  - serviceAccountToken: { path: token, expirationSeconds: 3600 }
+                  - configMap:
+                      name: kube-root-ca.crt
+                      items: [{ key: ca.crt, path: ca.crt }]
+                  - downwardAPI:
+                      items:
+                        - path: namespace
+                          fieldRef: { fieldPath: metadata.namespace }
+            {{- include "redis-ha-secure.vaultTokenVolume" . | nindent 12 }}
+---
+# Job template only (suspended): started by acl-sync when the revision changed.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ $apply }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "redis-ha-secure.labels" . | nindent 4 }}
+    app.kubernetes.io/component: acl-apply
+spec:
+  schedule: "0 0 1 1 *"
+  suspend: true
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    metadata:
+      labels:
+        app.kubernetes.io/component: acl-apply
+    spec:
+      backoffLimit: {{ .Values.acl.reload.backoffLimit }}
+      activeDeadlineSeconds: {{ .Values.jobs.activeDeadlineSeconds }}
+      ttlSecondsAfterFinished: {{ .Values.jobs.ttlSecondsAfterFinished }}
+      template:
+        metadata:
+          {{- include "redis-ha-secure.opsPodMeta" (dict "root" . "component" "acl-apply" "agentConfig" (printf "%s-vault-agent-ops" $full)) | nindent 10 }}
+        spec:
+          {{- include "redis-ha-secure.opsPodSpec" (dict "root" . "mode" "wait" "script" "acl-reload.sh") | nindent 10 }}
+{{- end }}

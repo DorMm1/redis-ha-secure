@@ -4,7 +4,7 @@
 #   helm upgrade --install demo charts/redis-ha-demo -n redis-demo --create-namespace --wait --timeout 20m
 #   kubectl -n redis-demo port-forward svc/redis-demo-dashboard 8080:8080   -> http://localhost:8080
 #
-# DEMO ONLY: the dashboard holds the acl-admin password and the apps' credentials, and
+# DEMO ONLY: the dashboard reads the acl-admin password and the apps' credentials from Vault, and
 # the S3 store runs inside the cluster (in production it lives in another failure domain).
 # Sized for a single-node cluster (Docker Desktop): no hard anti-affinity, small memory.
 # =============================================================================
@@ -20,34 +20,29 @@ demo:
     size: 2Gi
   podAnnotations:
     linkerd.io/inject: enabled
+    # the injected vault-agent-init runs before the Linkerd proxy: reach Vault directly
+    config.linkerd.io/skip-outbound-ports: "8200"
+  # Vault Agent Injector sidecar resources (annotations)
+  vaultAgent:
+    resources:
+      requests: { cpu: 10m, memory: 32Mi }
+      limits: { cpu: 200m, memory: 64Mi }
   resources:
     requests: { cpu: 20m, memory: 32Mi }
     limits: { cpu: 500m, memory: 96Mi }
 
 redis-ha-secure:
-  acl:
-    phase: 2
-    phase2:
-      demoteDefault: true
+  # Throw-away Vault started by demo/run-demo.sh (scripts/ci/vault-dev.sh, dev mode).
+  vault:
+    address: http://vault.vault.svc:8200
 
-  # Two demo identities. The intruder deliberately has NO entry.
-  aclUsers:
-    - namespace: redis-demo
-      serviceAccount: orders-api
-      redis:
-        - keyPrefix: "orders:"
-          access: [read, write]
-        - channel: "orders.events.*"
-          access: [publish, subscribe]
-    - namespace: redis-demo
-      serviceAccount: report-reader
-      redis:
-        - keyPrefix: "orders:"
-          access: [read]
-        - keyPrefix: "reports:"
-          access: [read, write]
-        - channel: "orders.events.*"
-          access: [subscribe]
+  # The identities are NOT declared here: they come from the GitOps project file that also
+  # drives Keycloak (keycloak-operator/keycloak-config-gitops/redis-demo.yaml), nested under
+  # this key by demo/run-demo.sh (GITOPS_DIR, PROJECT_FILES):
+  #   projects.redis-demo  static users orders-api + report-reader (the intruder has none)
+  #   projects.cart        dynamicNamespaces [cart]: cart-<ID> / cart-api-<ID>, created and
+  #                        deleted from the dashboard (section "Dynamic namespaces")
+  projects: {}
 
   linkerd:
     enabled: true
@@ -57,17 +52,11 @@ redis-ha-secure:
     extraIntraClients:
       - { name: redis-demo-dashboard, namespace: redis-demo }
 
-  monitoring:
-    podMonitor:
-      enabled: false
-    prometheusRule:
-      enabled: false
-
   dr:
     storage:
-      # the demo store (templates/store.yaml) creates bucket redis-dr and this Secret
+      # the demo store (templates/store.yaml) serves bucket redis-dr; its keys live in
+      # Vault <kv.path>/dr-storage (written by demo/run-demo.sh)
       remote: "s3:redis-dr/demo"
-      existingSecret: redis-ha-dr-storage
       egressPorts: [8080]
     backup:
       enabled: true

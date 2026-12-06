@@ -1,0 +1,26 @@
+# GitOps project file (keycloak-config-gitops format) used by the tests: a static project and
+# a dynamic one (namespace cart-<ID>, ServiceAccount cart-api-<ID>).
+projects:
+  billing:
+    namespaces: [billing, "billing-*"]    # the "*" pattern is Keycloak-only: no Redis user
+    services:
+      - name: invoice-api
+        roles:
+          custom: [billing:write]         # Keycloak role: ignored by redis-ha-secure
+          redis:
+            - keyPrefix: "invoices:"
+              access: [read, write]
+            - scripting: true
+      - name: keycloak-only               # no roles.redis: no Redis user
+        roles:
+          custom: [billing:read]
+  cart:
+    dynamicNamespaces: [cart]
+    services:
+      - name: cart-api
+        roles:
+          redis:
+            - keyPrefix: "cart:*:items:"
+              access: [read, write]
+            - channel: "cart.events.*"
+              access: [publish]

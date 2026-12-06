@@ -68,7 +68,7 @@ spec:
       namespace: {{ .namespace | default $.Release.Namespace }}
     {{- end }}
 {{- $clients := list -}}
-{{- range .Values.aclUsers -}}{{- $clients = append $clients (dict "name" .serviceAccount "namespace" .namespace) -}}{{- end -}}
+{{- range (include "redis-ha-secure.appUsers" . | fromJsonArray) -}}{{- $clients = append $clients (dict "name" .serviceAccount "namespace" .namespace) -}}{{- end -}}
 {{- range .Values.linkerd.extraClients -}}{{- $clients = append $clients (dict "name" .name "namespace" .namespace) -}}{{- end -}}
 {{- if $clients }}
 ---
@@ -268,7 +268,7 @@ spec:
       name: {{ $full }}-release-clients
 {{- end }}
 ---
-# Release-internal HAProxy users: ops Jobs and the RedisShake migration writer.
+# Release-internal HAProxy users: the ops Jobs.
 apiVersion: {{ $pv }}
 kind: MeshTLSAuthentication
 metadata:
@@ -279,10 +279,6 @@ spec:
   identityRefs:
     - kind: ServiceAccount
       name: {{ include "redis-ha-secure.opsServiceAccount" . }}
-    {{- if .Values.migration.enabled }}
-    - kind: ServiceAccount
-      name: {{ include "redis-ha-secure.migrationServiceAccount" . }}
-    {{- end }}
 {{- if $sub.haproxy.metrics.enabled }}
 ---
 apiVersion: {{ $sv }}

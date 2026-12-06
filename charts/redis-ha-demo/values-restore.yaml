@@ -2,15 +2,14 @@
 # under the dependency key. Used by `demo/run-demo.sh restore <backup-id>`:
 #   helm upgrade demo charts/redis-ha-demo -n redis-demo -f charts/redis-ha-demo/values-restore.yaml \
 #     --set redis-ha-secure.dr.restore.backupId=<id>
+# The injected vault-agent-init (agent-init-first) renders /vault/secrets/rclone.env first.
 redis-ha-secure:
   dr:
     restore:
       enabled: true
-      backupId: ""
+      backupId: ""   # REQUIRED, explicit (cat <remote>/LATEST). 'latest' is rejected.
+
   redis-ha:
-    redis:
-      podAnnotations:
-        config.linkerd.io/proxy-enable-native-sidecar: "true"
     extraInitContainers:
       - name: dr-restore-fetch
         image: docker.io/rclone/rclone:1.76.0
@@ -18,11 +17,10 @@ redis-ha-secure:
         command: ["/bin/sh", "-c", "$(DR_RESTORE_FETCH_SH)"]
         envFrom:
           - configMapRef: { name: redis-ha-dr-restore }
-          - secretRef: { name: redis-ha-dr-storage }
         resources:
           requests: { cpu: 100m, memory: 128Mi }
           limits: { cpu: "1", memory: 512Mi }
-        securityContext:
+        securityContext:   # UID/GID from the pod securityContext
           runAsNonRoot: true
           readOnlyRootFilesystem: true
           allowPrivilegeEscalation: false
@@ -39,7 +37,7 @@ redis-ha-secure:
         resources:
           requests: { cpu: 100m, memory: 64Mi }
           limits: { cpu: "1", memory: 256Mi }
-        securityContext:
+        securityContext:   # UID/GID from the pod securityContext
           runAsNonRoot: true
           readOnlyRootFilesystem: true
           allowPrivilegeEscalation: false

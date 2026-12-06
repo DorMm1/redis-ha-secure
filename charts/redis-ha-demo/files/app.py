@@ -6,6 +6,10 @@ report-reader : reads orders, writes reports:summary, and keeps trying to tamper
                 (must be denied by its ACL: read-only on orders:)
 intruder      : a workload with NO catalog entry. Keeps trying to reach Redis through HAProxy.
                 Linkerd rejects its identity before Redis ever sees a byte.
+cart-api      : a DYNAMIC instance (namespace cart-<ID>, ServiceAccount cart-api-<ID>). Adds items
+                under cart:<ID>:items:* (grant "cart:*:items:"), reads orders:seq, publishes
+                cart.events.added, and keeps trying cart:<ID>:checkout and orders:seq writes
+                (both outside its grant: must be denied).
 """
 import json
 import os
@@ -123,6 +127,46 @@ def intruder():
         time.sleep(5)
 
 
+def cart_api():
+    iid = os.environ["INSTANCE_ID"]
+    r = None
+    with lock:
+        stats["extra"]["instance"] = iid
+    while True:
+        try:
+            if r is None:
+                r = client()
+                with lock:
+                    stats["extra"]["user"] = read_secret(CREDS, "username")
+            n = r.call("INCR", f"cart:{iid}:items:seq")
+            r.call("HSET", f"cart:{iid}:items:{n}", "sku", random.choice(["apple", "pear", "fig", "kiwi"]),
+                   "qty", random.randint(1, 5))
+            seq = r.call("GET", "orders:seq")
+            r.call("PUBLISH", "cart.events.added", f"{iid}:{n}")
+            mark_ok()
+            with lock:
+                stats["extra"].update({"items": n, "orders_seq_seen": seq})
+            denials = {}
+            for key in (f"cart:{iid}:checkout", "orders:seq"):  # both outside the grant
+                try:
+                    r.call("SET", key, "1")
+                    denials[key] = "ALLOWED (should never happen)"
+                except RedisError as e:
+                    denials[key] = str(e)[:90]
+                    with lock:
+                        stats["denied"] += 1
+            with lock:
+                stats["extra"]["denials"] = denials
+        except (RedisError, OSError, ConnectionError, FileNotFoundError) as e:
+            mark_error(e)
+            if r is not None:
+                r.close()
+            r = None
+            time.sleep(1)
+            continue
+        time.sleep(1)
+
+
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         with lock:
@@ -137,6 +181,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    target = {"orders-api": orders_api, "report-reader": report_reader, "intruder": intruder}[ROLE]
+    target = {"orders-api": orders_api, "report-reader": report_reader, "intruder": intruder,
+              "cart-api": cart_api}[ROLE]
     threading.Thread(target=target, daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0", 8080), Handler).serve_forever()

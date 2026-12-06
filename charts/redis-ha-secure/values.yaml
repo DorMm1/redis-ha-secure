@@ -2,20 +2,36 @@
 # redis-ha-secure - wrapper around DandyDeveloper/redis-ha 4.39.0
 # =============================================================================
 # Layout of this file
-#   1. global.redisSecure      shared knobs readable from BOTH this chart and the
-#                              redis-ha subchart templates (tpl'd customConfig)
-#   2. acl / infraCredentials  ACL phase flag, ACL Secret, infra credentials
-#   3. aclUsers                declarative catalog (Kubernetes SA -> Redis ACL user)
-#   4. jobs / networkPolicy / linkerd / monitoring
-#   5. redis-ha                subchart values. EVERY key below was checked against
-#                              the pinned chart's values.yaml (4.39.0). Nothing is invented.
+#   1. global      image registry (air-gap), knobs shared with the subchart templates,
+#                  OpenShift
+#   2. redis-ha    subchart values. EVERY key was checked against the pinned chart's
+#                  values.yaml (4.39.0). Linkerd + Vault Agent Injector annotations.
+#   3. acl         ACL rules of the infrastructure users, reload / drift / sync
+#      aclUsers    declarative catalog (Kubernetes ServiceAccount -> Redis ACL user)
+#   4. vault       the build Job's Vault API access, KV layout, role names
+#   5. jobs / networkPolicy / linkerd (authorization policy) / dr (backup + restore)
+# Overlays: values-haproxy.yaml, values-dr-restore.yaml, values-openshift.yaml,
+#           values-edot.yaml, values-vault-migration.yaml (upgrade from 1.x),
+#           values-demo.yaml (Docker Desktop + throw-away Vault: demos and tests only).
 #
-# No secret material belongs in this file (or any values file). Passwords live in:
-#   * the infra credentials Secret  (pre-created / ESO, or generated once by the build Job)
-#   * per-consumer Secrets in the workload namespaces (pre-created / ESO, or generated once)
+# No secret material belongs in this file (or any values file), and the chart never
+# creates a Kubernetes Secret. Every credential lives in Vault (KV v2) under
+# <vault.kv.mount>/<vault.kv.path>/ and is generated there ONCE by the build Job:
+#   infra/<identity>      password [+ password-previous] of each infrastructure user
+#   acl                   rendered ACL + include files (consumed by the Redis pods)
+#   clients/<ns>/<sa>     catalog user credentials (read by the workload's own SA)
+#   dr-storage            rclone RCLONE_CONFIG_* keys   (dr.* only, you provide them)
+# Pods receive them through the Vault Agent Injector (Kubernetes auth, projected SA
+# token) as files in /vault/secrets (memory). One-time Vault setup: vault/bootstrap.sh.
+# Images: images.txt (repository root).
 # =============================================================================
 
 global:
+  # Air-gap: registry that replaces the registry of every image THIS chart renders
+  # (jobs.kubectlImage, dr.storage.image). The redis-ha images below are literal values
+  # (the subchart cannot template them): set them to the same registry; rendering fails
+  # if one does not start with "<imageRegistry>/". Empty = use each image's own registry.
+  imageRegistry: ""
   redisSecure:
     # maxmemory = <this percentage> of redis-ha.redis.resources.limits.memory when
     # redis-ha.redis.config.maxmemory is "auto". >= 1000mb results are rounded down to
@@ -35,398 +51,24 @@ global:
       # Log every client connection (tcplog) to stdout. Health-check state changes
       # are always logged.
       logConnections: false
-
-# -----------------------------------------------------------------------------
-# ACL
-# -----------------------------------------------------------------------------
-acl:
-  # 1 = default user keeps full rights (chart auth secret) and is used ONLY by
-  #     Sentinel / replication / chart probes. App users come from aclUsers.
-  # 2 = dedicated least-privilege infra users (replica-user, sentinel-user,
-  #     sentinel-peer, haproxy-user, exporter-user, acl-admin). Redis and Sentinel
-  #     `default` are demoted to probe-only identities. See README "Phase 1 -> 2".
-  phase: 1
-  phase2:
-    # When false, phase 2 only ADDS the infra users and switches replication/Sentinel
-    # to them. `default` keeps full rights. Use this as an optional intermediate step.
-    demoteDefault: true
-
-  # ONE Secret holds every ACL artefact. It is built by the pre-install/pre-upgrade
-  # Job (hashes are computed there; never in git) and is mounted WITHOUT subPath:
-  #   users.acl            -> aclfile of every Redis node
-  #   sentinel-users.acl   -> aclfile of every Sentinel
-  #   redis-infra.conf     -> `include`d by redis.conf   (masteruser/masterauth)
-  #   sentinel-infra.conf  -> `include`d by sentinel.conf (auth-user/auth-pass, sentinel-user/pass)
-  # The name must match redis-ha.extraVolumes (YAML anchor below). The chart validates this.
-  secretName: &aclSecretName redis-ha-acl
-  # Must match redis-ha.redis.extraVolumeMounts / redis-ha.sentinel.extraVolumeMounts.
-  redisMountPath: /etc/redis-secure/acl
-  sentinelMountPath: /etc/redis-secure/sentinel-acl
-
-  # Username convention, mirrors the Keycloak users: <prefix>.<namespace>.<sa-name>
-  usernamePrefix: system.serviceaccount
-
-  # Appended to EVERY catalog user after the generated rules (for example
-  # ["-scan", "-randomkey"] to stop key-name enumeration across tenants; see README pitfalls).
-  appUserExtraRules: []
-
-  # Catalog users on the SENTINELS (same username/password as on Redis) so that
-  # Sentinel-aware clients can discover the master.
-  #   auto  = only when HAProxy is disabled (in HAProxy mode clients never reach Sentinel)
-  #   true / false = force
-  sentinelClientAccess: auto
-  # Discovery only, from the Redis Sentinel docs, plus +switch-master notifications.
-  sentinelClientRules: >-
-    resetkeys resetchannels &+switch-master -@all +auth +hello +ping +role +command
-    +client|getname +client|id +client|setname +sentinel|get-master-addr-by-name
-    +sentinel|master +sentinel|masters +sentinel|myid +sentinel|replicas +sentinel|slaves
-    +sentinel|sentinels +subscribe +unsubscribe
-
-  # Rules of the infrastructure identities. Every line is prefixed with
-  # `reset on #<sha256>` by the build Job. Change these only with care. The reload Job
-  # runs an ACL DRYRUN preflight against a throw-away local redis-server and refuses
-  # to apply a file in which an infra user lost a command Sentinel/replication needs
-  # (guards against redis/redis#9772).
-  infraRules:
-    # --- Redis nodes ---------------------------------------------------------------
-    # Phase 1 `default`: full command set, but only the Sentinel hello channel
-    # (see the Sentinel docs warning about forged __sentinel__:hello messages).
-    redisDefaultPhase1: "~* resetchannels &__sentinel__:hello +@all"
-    # Phase 2 `default`: only what the chart's built-in scripts need
-    # (probes: PING/ROLE, preStop + split-brain-fix: INFO, split-brain reinit: SHUTDOWN).
-    redisDefaultPhase2: "resetkeys resetchannels -@all +ping +role +info +shutdown"
-    replicaUser: "resetkeys resetchannels -@all +psync +replconf +ping"
-    sentinelUser: >-
-      resetkeys resetchannels &__sentinel__:hello -@all +multi +slaveof +ping +exec
-      +subscribe +config|rewrite +role +publish +info +client|setname +client|kill +script|kill
-    haproxyUser: "resetkeys resetchannels -@all +ping +info +role +auth"
-    # redis_exporter README ("Redis 8.8 and later") with +eval and wildcard +client
-    # removed (no scripting, no CLIENT KILL). Verified on a live cluster with ACL LOG.
-    exporterUser: >-
-      resetkeys resetchannels -@all +@connection +memory -readonly +strlen +config|get
-      +xinfo +pfcount -quit +zcard +type +xlen -readwrite -command +command|info
-      +client|list +client|info +client|setname +client|getname +client|id -wait +scard
-      +llen +hlen +arcount +get +slowlog +cluster|info +cluster|slots +cluster|nodes
-      -hello -echo +info +latency +scan -reset -auth -asking
-    # Used by the reload / drift Jobs and the test scripts.
-    aclAdmin: >-
-      resetkeys resetchannels -@all +ping +info +role +acl|load +acl|list +acl|getuser
-      +acl|setuser +acl|log +acl|dryrun +acl|whoami +acl|users +config|get +config|set
-      +config|rewrite +client|list +client|kill +client|setname
-    # --- Sentinels -------------------------------------------------------------------
-    sentinelDefaultPhase1: "~* &* +@all"
-    # Chart scripts: liveness PING, lib.sh get-master-addr-by-name, init/preStop
-    # SENTINEL FAILOVER, split-brain-fix SENTINEL RESET.
-    sentinelDefaultPhase2: >-
-      resetkeys resetchannels -@all +ping +sentinel|get-master-addr-by-name
-      +sentinel|failover +sentinel|reset
-    # Sentinel -> Sentinel links (`sentinel sentinel-user/sentinel-pass`). Commands a
-    # Sentinel sends to its peers: AUTH, CLIENT SETNAME, PING, PUBLISH hello,
-    # SENTINEL IS-MASTER-DOWN-BY-ADDR.
-    sentinelPeer: >-
-      resetkeys resetchannels &__sentinel__:hello -@all +ping +publish +client|setname
-      +sentinel|is-master-down-by-addr
-    sentinelHaproxy: "resetkeys resetchannels -@all +ping +sentinel|get-master-addr-by-name"
-    # RedisShake writer (migration.enabled): RESTORE for the initial copy, then the
-    # replicated write stream of the old cluster. No admin, flush, pub/sub or scripting.
-    migrationUser: >-
-      ~* resetchannels -@all +@write +@keyspace +@connection +@transaction -@dangerous
-      +restore +select +ping +info -flushall -flushdb -swapdb -@scripting -@pubsub
-    # DR backup (dr.backup.enabled): `redis-cli --rdb` = REPLCONF rdb-only + SYNC, plus
-    # ROLE/INFO to pick the freshest replica. Verified with ACL LOG on Redis 8.8.
-    # SYNC streams the WHOLE dataset: treat backup-password like a read-all credential.
-    backupUser: "resetkeys resetchannels -@all +ping +role +info +sync +replconf"
-    sentinelAclAdmin: >-
-      resetkeys resetchannels -@all +ping +info +role +acl|load +acl|list +acl|getuser
-      +acl|setuser +acl|log +acl|dryrun +acl|whoami +acl|users +client|list +client|setname
-      +sentinel|master +sentinel|masters +sentinel|replicas +sentinel|sentinels
-      +sentinel|ckquorum +sentinel|get-master-addr-by-name +sentinel|failover +sentinel|set
-      +sentinel|config +sentinel|myid +sentinel|info-cache
-
-  reload:
-    # Hook Job (post-install/post-upgrade) that waits for the mounted Secret to update,
-    # switches runtime auth (phase changes), runs ACL LOAD on every node through the
-    # headless service and verifies ACL LIST is identical everywhere. No pod restarts.
-    enabled: true
-    timeoutSeconds: 600
-    backoffLimit: 1
-  driftCheck:
-    enabled: true
-    schedule: "*/15 * * * *"
-
-# Infrastructure credentials (one Secret in the release namespace).
-infraCredentials:
-  secretName: &infraSecretName redis-ha-infra-credentials
-  # true  -> the build Job creates the Secret / missing keys ONCE with random values
-  #          (existing keys are never overwritten).
-  # false -> the Secret must be pre-created (for example by External Secrets Operator).
-  generate: true
-  # Key names. `default` and `sentinelDefault` are also wired into the chart
-  # (redis-ha.authKey / redis-ha.sentinel.authKey) and validated.
-  # Rotation: add `<key>-previous` with the old value (see README runbook).
-  keys:
-    default: default-password                    # Redis `default` (chart AUTH env)
-    sentinelDefault: sentinel-default-password   # Sentinel `default` (chart SENTINELAUTH env)
-    aclAdmin: acl-admin-password
-    exporter: exporter-password
-    replica: replica-password                    # phase 2
-    sentinelUser: sentinel-user-password         # phase 2
-    sentinelPeer: sentinel-peer-password         # phase 2
-    migration: migration-password                # migration.enabled only
-    backup: backup-password                      # dr.backup.enabled only
-
-# -----------------------------------------------------------------------------
-# Declarative user catalog: one Redis ACL user per Kubernetes ServiceAccount.
-# Username: <acl.usernamePrefix>.<namespace>.<serviceAccount>
-# -----------------------------------------------------------------------------
-# - namespace: orders                 # concrete namespace. Wildcards are REJECTED.
-#   serviceAccount: orders-api
-#   # Optional pre-created Secret (in `namespace`) holding the plaintext password.
-#   # If omitted, the build Job generates a password ONCE into `credentialsSecret`.
-#   passwordSecret: { name: redis-acl-orders-api, key: password }
-#   credentialsSecret: redis-acl-orders-api   # default: redis-acl-<serviceAccount>
-#   scripting: false                          # true -> +@scripting (minus SCRIPT FLUSH/FUNCTION mgmt) instead of -@scripting
-#   extraRules: []                            # appended verbatim, e.g. ["+role"]
-#   redis:
-#     - keyPrefix: "orders:"
-#       access: [read, write]                 # read -> %R~  write -> %W~  both -> ~
-#     - channel: "orders.events.*"
-#       access: [publish, subscribe]
-aclUsers: []
-
-# -----------------------------------------------------------------------------
-# Jobs (ACL build / reload / drift check)
-# -----------------------------------------------------------------------------
-jobs:
-  kubectlImage:
-    repository: docker.io/alpine/k8s
-    tag: "1.35.10"
-    pullPolicy: IfNotPresent
-  # The reload/drift Jobs use the same (patched) Redis image as the cluster
-  # (redis-ha.image) so redis-cli matches the server.
-  activeDeadlineSeconds: 900
-  ttlSecondsAfterFinished: 86400
-  podAnnotations:
-    # Jobs talk to meshed Redis pods, so they must be meshed too. Native sidecars
-    # (Kubernetes >= 1.29) let the Job complete while the proxy is still running.
-    linkerd.io/inject: enabled
-    config.linkerd.io/proxy-enable-native-sidecar: "true"
-  resources:
-    requests: { cpu: 50m, memory: 64Mi }
-    limits: { cpu: 500m, memory: 128Mi }
-  podSecurityContext:
-    runAsNonRoot: true
-    runAsUser: 65532
-    runAsGroup: 65532
-    fsGroup: 65532
-    seccompProfile: { type: RuntimeDefault }
-  containerSecurityContext:
-    runAsNonRoot: true
-    readOnlyRootFilesystem: true
-    allowPrivilegeEscalation: false
-    capabilities: { drop: [ALL] }
-    seccompProfile: { type: RuntimeDefault }
-  nodeSelector: {}
-  tolerations: []
-
-# -----------------------------------------------------------------------------
-# NetworkPolicy (replaces the chart's own, which is disabled below)
-# -----------------------------------------------------------------------------
-networkPolicy:
-  enabled: true
-  # Client namespaces are derived from aclUsers. Add more here (for example namespaces
-  # that only use Sentinel discovery through another workload).
-  extraClientNamespaces: []
-  monitoring:
-    # Peers allowed to scrape the exporter (9121) and the Linkerd proxy metrics (4191).
-    from:
-      - namespaceSelector:
-          matchLabels:
-            kubernetes.io/metadata.name: monitoring
-  egress:
-    enabled: true
-    dns:
-      - namespaceSelector:
-          matchLabels:
-            kubernetes.io/metadata.name: kube-system
-        podSelector:
-          matchLabels:
-            k8s-app: kube-dns
-    # Ports the DNS pods listen on (NetworkPolicy matches the POD port, not the Service
-    # port). OpenShift DNS pods listen on 5353 (values-openshift.yaml).
-    dnsPorts: [53]
-    # Linkerd control plane (identity 8080, destination 8086, policy 8090).
-    linkerdControlPlane:
-      - namespaceSelector:
-          matchLabels:
-            kubernetes.io/metadata.name: linkerd
-
-# -----------------------------------------------------------------------------
-# Live migration from an existing (legacy) Redis into this release (RedisShake).
-# Runs a RedisShake Deployment that replicates from the OLD master (PSYNC: initial RDB,
-# then the live write stream) and writes into THIS cluster through HAProxy as
-# `migration-user` (key migration-password in the infra Secret). Remove it after cutover
-# (README "Migration from the existing redis-ha + HAProxy").
-# -----------------------------------------------------------------------------
-migration:
-  enabled: false
-  image:
-    repository: ghcr.io/tair-opensource/redisshake
-    tag: "4.7.0"
-    pullPolicy: IfNotPresent
-  source:
-    # The old cluster's HAProxy (always routes to its current master), host:port.
-    address: ""
-    # Empty = the old `default` user (requirepass).
-    username: ""
-    # Pre-created Secret IN THIS RELEASE'S NAMESPACE holding the old password.
-    passwordSecret:
-      name: ""
-      key: auth
-    tls: false
-  # RedisShake filters. PUBLISH/SPUBLISH are never replayed (subscribers of the new
-  # cluster must not receive old messages twice), and pub/sub needs no data copy.
-  filter:
-    allowKeyPrefixes: []
-    blockKeyPrefixes: []   # add an app's prefixes once that app writes to the new cluster
-    allowDbs: []
-    blockDbs: []
-  # RESTORE behaviour for keys that already exist in the target during the RDB phase.
-  # rewrite = idempotent: a restarted migration simply re-copies (keys deleted on the
-  # source between the two runs remain in the target; see README).
-  restoreBehavior: rewrite
-  targetMaxQps: 50000
-  resources:
-    requests: { cpu: 200m, memory: 256Mi }
-    limits: { cpu: "2", memory: 1Gi }
-  podAnnotations:
-    linkerd.io/inject: enabled
-
-# -----------------------------------------------------------------------------
-# Disaster recovery (README "Disaster recovery"). Replication and Sentinel protect
-# against pod/node loss only. A FLUSHALL, a bad deploy, a lost namespace or a lost
-# cluster reaches every replica, so data needs off-cluster, point-in-time copies.
-# -----------------------------------------------------------------------------
-dr:
-  storage:
-    # rclone "<remote>:<bucket>/<path>". The remote is defined ONLY by env vars in
-    # existingSecret, for example (S3):
-    #   RCLONE_CONFIG_S3_TYPE=s3  RCLONE_CONFIG_S3_PROVIDER=AWS  RCLONE_CONFIG_S3_ENV_AUTH=false
-    #   RCLONE_CONFIG_S3_ACCESS_KEY_ID=...  RCLONE_CONFIG_S3_SECRET_ACCESS_KEY=...
-    #   RCLONE_CONFIG_S3_REGION=eu-west-1  RCLONE_CONFIG_S3_SERVER_SIDE_ENCRYPTION=aws:kms
-    # Client-side encryption: add an rclone `crypt` remote on top (RCLONE_CONFIG_ENC_TYPE=crypt,
-    # RCLONE_CONFIG_ENC_REMOTE=s3:bucket/redis/prod, RCLONE_CONFIG_ENC_PASSWORD=<rclone obscure>)
-    # and set remote: "enc:". Keep the crypt password in your secret store, NOT only in this cluster.
-    remote: ""
-    existingSecret: redis-ha-dr-storage
-    image:
-      repository: docker.io/rclone/rclone
-      tag: "1.76.0"
-      pullPolicy: IfNotPresent
-    # NetworkPolicy egress from the Redis pods to the object store, used only while
-    # dr.restore.enabled (the backup Job pods are not selected by any policy).
-    # Example: [{ ipBlock: { cidr: 52.218.0.0/17 } }]. Empty = any destination on egressPorts.
-    egressTo: []
-    egressPorts: [443]
-  backup:
+  # OpenShift (values-openshift.yaml). Linkerd's proxy runs as the fixed UID 2102, which
+  # the default restricted-v2 SCC rejects, so meshed pods need nonroot-v2 (any fixed
+  # non-root UID, fsGroup allowed). The chart binds ITS OWN ServiceAccounts to that SCC
+  # through the SCC's "use" ClusterRole (what `oc adm policy add-scc-to-user` does):
+  # redis, HAProxy, ACL build (hook) / reload / drift / sync, DR backup, legacy cleanup.
+  # Client workloads in other namespaces need the same binding for their own SAs.
+  openshift:
     enabled: false
-    # RPO for "everything is lost" = this interval (replication covers everything else).
-    schedule: "7 * * * *"
-    timeZone: ""
-    # replica: snapshot only from a connected replica (no fork on the master); fail otherwise.
-    # any:     fall back to the master when no replica is connected.
-    source: replica
-    snapshotTimeoutSeconds: 1800
-    activeDeadlineSeconds: 3600
-    retention:
-      # Delete backups older than `days` (0 = never; use bucket lifecycle / Object Lock),
-      # but always keep the newest `keepLast`, so failing backups never prune the last good ones.
-      days: 14
-      keepLast: 24
-    # One RDB. Usually 20-50 % of used_memory.
-    spoolSizeLimit: 20Gi
-    resources:
-      snapshot:
-        requests: { cpu: 50m, memory: 64Mi }
-        limits: { cpu: "1", memory: 256Mi }
-      upload:
-        requests: { cpu: 50m, memory: 128Mi }
-        limits: { cpu: "1", memory: 512Mi }
-    podAnnotations:
-      linkerd.io/inject: enabled
-      config.linkerd.io/proxy-enable-native-sidecar: "true"
-  restore:
-    # Bootstrap restore of an EMPTY cluster (new cluster, or PVCs deleted). Use
-    # values-dr-restore.yaml: it also adds the dr-restore-* init containers to every Redis pod.
-    # Pods that already have data are never touched.
-    enabled: false
-    # Explicit backup id (directory under dr.storage.remote, see <remote>/LATEST).
-    backupId: ""
-    # Fixed name: the subchart does not template extraInitContainers.
-    configMapName: redis-ha-dr-restore
-
-# -----------------------------------------------------------------------------
-# OpenShift (values-openshift.yaml). Linkerd's proxy runs as the fixed UID 2102, which
-# the default restricted-v2 SCC rejects, so meshed pods need nonroot-v2 (any fixed
-# non-root UID, fsGroup allowed). The chart binds ITS OWN ServiceAccounts to that SCC
-# through the SCC's "use" ClusterRole (what `oc adm policy add-scc-to-user` does):
-# redis, HAProxy, ACL build (hook) / reload / drift, migration, DR backup.
-# Client workloads in other namespaces need the same binding for their own SAs.
-# -----------------------------------------------------------------------------
-openshift:
-  enabled: false
-  scc:
-    bind: true
-    clusterRole: system:openshift:scc:nonroot-v2
-
-# -----------------------------------------------------------------------------
-# Linkerd authorization policy
-# -----------------------------------------------------------------------------
-linkerd:
-  # Renders Server / MeshTLSAuthentication / AuthorizationPolicy (+ NetworkAuthentication).
-  # Pod injection itself is configured in redis-ha.redis.podAnnotations below. The chart
-  # fails rendering if they disagree.
-  enabled: true
-  serverApiVersion: policy.linkerd.io/v1beta3
-  policyApiVersion: policy.linkerd.io/v1alpha1
-  # Extra identities allowed on 6379/26379 in addition to the aclUsers ServiceAccounts.
-  extraClients: []   # - { name: debug-tools, namespace: platform }
-  # Operator tooling that must reach the Redis/Sentinel pods DIRECTLY (6379/26379, like the
-  # ops Jobs), e.g. an admin console. Authorization still comes from Redis ACLs (acl-admin).
-  extraIntraClients: []   # - { name: redis-console, namespace: redis }
-  monitoring:
-    # Meshed Prometheus ServiceAccounts allowed to scrape 9121.
-    serviceAccounts: []   # - { name: prometheus-k8s, namespace: monitoring }
-    # For an UNmeshed Prometheus: source CIDRs (NetworkAuthentication).
-    networks: []          # - cidr: 10.0.0.0/8
-
-# -----------------------------------------------------------------------------
-# Monitoring (Prometheus Operator CRDs)
-# -----------------------------------------------------------------------------
-monitoring:
-  podMonitor:
-    enabled: true
-    interval: 30s
-    labels: {}
-  prometheusRule:
-    enabled: true
-    labels: {}
-    memoryUsedRatioWarning: 0.80
-    fragmentationRatioWarning: 1.5
-    # Ignore fragmentation while the dataset is small (ratio is meaningless there).
-    fragmentationMinUsedBytes: 104857600
-    driftCheckJobAlert: true
-    # RedisAclDriftCheckFailed fires when the last SUCCESSFUL drift run is older than this
-    # (default: 3 missed 15-minute runs).
-    driftCheckMaxAgeSeconds: 3600
-    # RedisBackupMissing fires when the last SUCCESSFUL dr-backup run is older than this
-    # (default: 3 missed hourly runs). Only rendered when dr.backup.enabled.
-    backupMaxAgeSeconds: 10800
+    scc:
+      bind: true
+      clusterRole: system:openshift:scc:nonroot-v2
 
 # =============================================================================
 # redis-ha subchart (DandyDeveloper) - keys verified against chart 4.39.0
 # =============================================================================
 redis-ha:
+  # Literal image references (the subchart does not template them). With
+  # global.imageRegistry set, every image below must use that registry (validated).
   image:
     repository: public.ecr.aws/docker/library/redis
     # Latest patch of the chart's Redis line (8.8.x). It includes the Lua fixes for
@@ -445,11 +87,12 @@ redis-ha:
     topologyKey: topology.kubernetes.io/zone
     whenUnsatisfiable: ScheduleAnyway
 
-  # Chart auth wiring. Passwords come from the infra Secret (never from values).
-  # Keep these equal to infraCredentials.* (validated).
-  auth: true
-  existingSecret: *infraSecretName
-  authKey: default-password
+  # The subchart can read its script/probe password ONLY from a Kubernetes Secret
+  # (secretKeyRef). No Secret is allowed, so its auth is off: its scripts connect
+  # unauthenticated as the password-less, probe-only `default` user
+  # (acl.infraRules.redisDefault / sentinelDefault). Every other identity authenticates
+  # with a Vault-held password. Validated.
+  auth: false
 
   # Dedicated ServiceAccount, no API token (nothing in the pod talks to the API server).
   serviceAccount:
@@ -498,7 +141,11 @@ redis-ha:
     resources:
       requests: { cpu: 20m, memory: 32Mi }
       limits: { cpu: 100m, memory: 64Mi }
+  # `helm test` only (shellcheck of the rendered scripts).
   configmapTest:
+    image:
+      repository: docker.io/koalaman/shellcheck
+      tag: v0.11.0
     resources:
       requests: { cpu: 20m, memory: 32Mi }
       limits: { cpu: 200m, memory: 64Mi }
@@ -563,11 +210,13 @@ redis-ha:
       dir "/data"
       port {{ .Values.redis.port }}
       bind * -::*
-      protected-mode yes
+      # Required: with a password-less `default`, protected mode refuses every
+      # non-loopback connection. Access is restricted by NetworkPolicy + Linkerd identity.
+      protected-mode no
       enable-debug-command no
       enable-module-command no
       enable-protected-configs no
-      aclfile /etc/redis-secure/acl/users.acl
+      aclfile /vault/secrets/users.acl
       acl-pubsub-default resetchannels
       acllog-max-len 256
       {{- range $key, $value := .Values.redis.config }}
@@ -581,33 +230,42 @@ redis-ha:
       {{ $key }} {{ $value }}
       {{- end }}
       {{- end }}
-      include /etc/redis-secure/acl/redis-infra.conf
+      include /vault/secrets/redis-infra.conf
 
-    # Linkerd: inject, and mark BOTH ports opaque (the annotation replaces the default list).
     podAnnotations:
+      # --- Linkerd: inject, and mark BOTH ports opaque (the annotation replaces the default list).
       linkerd.io/inject: enabled
       config.linkerd.io/opaque-ports: "6379,26379"
       config.linkerd.io/default-inbound-policy: all-authenticated
+      config.linkerd.io/proxy-enable-native-sidecar: "true"
       config.linkerd.io/proxy-cpu-request: 50m
       config.linkerd.io/proxy-cpu-limit: "1"
       config.linkerd.io/proxy-memory-request: 64Mi
       config.linkerd.io/proxy-memory-limit: 256Mi
+      # Vault traffic bypasses the proxy: vault-agent-init runs FIRST, before the proxy
+      # exists. Must list the Vault port.
+      config.linkerd.io/skip-outbound-ports: "8200"
+      # --- Vault Agent Injector. The agent config (auth role, templates) comes from the
+      # ConfigMap the chart renders (vault.agent.configMapName, validated). Address, CA and
+      # agent image come from the injector's own configuration.
+      vault.hashicorp.com/agent-inject: "true"
+      vault.hashicorp.com/agent-configmap: redis-ha-vault-agent
+      # Projected token with the Vault audience (redis-ha.extraVolumes below).
+      vault.hashicorp.com/agent-service-account-token-volume-name: vault-token
+      # Render before every other init container (DR restore reads rclone.env).
+      vault.hashicorp.com/agent-init-first: "true"
+      vault.hashicorp.com/agent-requests-cpu: 10m
+      vault.hashicorp.com/agent-requests-mem: 32Mi
+      vault.hashicorp.com/agent-limits-cpu: 200m
+      vault.hashicorp.com/agent-limits-mem: 64Mi
 
     terminationGracePeriodSeconds: 60
-    extraVolumeMounts:
-      - name: redis-acl
-        mountPath: /etc/redis-secure/acl
-        readOnly: true
 
   sentinel:
     port: 26379
     quorum: 2
-    # Sentinel's own `default` user. Its password comes from the infra Secret. The
-    # chart scripts use it (-a $SENTINELAUTH), and Sentinels authenticate to each
-    # other with it in phase 1. Its rights are set in sentinel-users.acl.
-    auth: true
-    existingSecret: *infraSecretName
-    authKey: sentinel-default-password
+    # Sentinel's own `default` user is password-less and probe-only (see `auth` above).
+    auth: false
     resources:
       requests: { cpu: 50m, memory: 64Mi }
       limits: { cpu: 200m, memory: 64Mi }
@@ -619,9 +277,9 @@ redis-ha:
     customConfig: |-
       dir "/data"
       port {{ .Values.sentinel.port }}
-      protected-mode yes
-      aclfile /etc/redis-secure/sentinel-acl/sentinel-users.acl
-      requirepass replace-default-sentinel-auth
+      # Required with a password-less `default` (see redis customConfig).
+      protected-mode no
+      aclfile /vault/secrets/sentinel-users.acl
       {{- range $key, $value := .Values.sentinel.config }}
       {{- if eq "maxclients" $key }}
       {{ $key }} {{ $value }}
@@ -629,34 +287,26 @@ redis-ha:
       sentinel {{ $key }} {{ template "redis-ha.masterGroupName" $ }} {{ $value }}
       {{- end }}
       {{- end }}
-      include /etc/redis-secure/sentinel-acl/sentinel-infra.conf
-    extraVolumeMounts:
-      - name: sentinel-acl
-        mountPath: /etc/redis-secure/sentinel-acl
-        readOnly: true
+      include /vault/secrets/sentinel-infra.conf
 
-  # Directory mounts (NO subPath) so kubelet propagates Secret updates. `items`
-  # projects only what each container needs.
+  # Credentials: the Vault Agent Injector (annotations above) adds vault-agent-init + a
+  # vault-agent sidecar. They log in with this projected token (audience =
+  # vault.auth.audience, validated) and render the ACL files, the include files and the
+  # exporter password into /vault/secrets (memory, shared by every container). The sidecar
+  # re-renders on change, the reload Job then runs ACL LOAD: no restarts.
   extraVolumes:
-    - name: redis-acl
-      secret:
-        secretName: *aclSecretName
-        defaultMode: 0440
-        items:
-          - { key: users.acl, path: users.acl }
-          - { key: redis-infra.conf, path: redis-infra.conf }
-    - name: sentinel-acl
-      secret:
-        secretName: *aclSecretName
-        defaultMode: 0440
-        items:
-          - { key: sentinel-users.acl, path: sentinel-users.acl }
-          - { key: sentinel-infra.conf, path: sentinel-infra.conf }
+    - name: vault-token
+      projected:
+        sources:
+          - serviceAccountToken: { audience: vault, path: token, expirationSeconds: 3600 }
 
   # The chart's exporter can only authenticate with the chart auth secret (default user)
-  # and no username, so we disable it and run redis_exporter as an extra container that
-  # logs in as exporter-user. acl-watch reports which ACL revision kubelet has mounted
-  # (read by the reload Job through `kubectl logs`), and it never loads anything itself.
+  # and no username, so it is disabled and redis_exporter runs as an extra container that
+  # logs in as exporter-user (password file rendered by Vault Agent; the agent calls
+  # /-/reload after a rotation). acl-watch reports which ACL revision Vault Agent has
+  # rendered (read by the reload Job through `kubectl logs`); it never loads anything.
+  # Images here are literal (the subchart does not template them): with
+  # global.imageRegistry set they must use that registry (validated).
   exporter:
     enabled: false
   extraContainers:
@@ -668,11 +318,9 @@ redis-ha:
           value: redis://localhost:6379
         - name: REDIS_USER
           value: exporter-user
-        - name: REDIS_PASSWORD
-          valueFrom:
-            secretKeyRef:
-              name: *infraSecretName
-              key: exporter-password
+        # JSON {"redis://localhost:6379": "<password>"}, rendered by Vault Agent.
+        - name: REDIS_PASSWORD_FILE
+          value: /vault/secrets/exporter-password.json
       ports:
         - name: http-metrics
           containerPort: 9121
@@ -707,17 +355,10 @@ redis-ha:
           rev() { head -n1 "$1" 2>/dev/null | sed -n 's/^user acl-revision .*#\([0-9a-f]\{64\}\).*$/\1/p'; }
           last=""; n=0
           while true; do
-            cur="users=$(rev /etc/redis-secure/acl/users.acl) sentinel=$(rev /etc/redis-secure/sentinel-acl/sentinel-users.acl)"
+            cur="users=$(rev /vault/secrets/users.acl) sentinel=$(rev /vault/secrets/sentinel-users.acl)"
             if [ "$cur" != "$last" ] || [ $n -ge 60 ]; then echo "acl-revision $cur"; last="$cur"; n=0; fi
             n=$((n+1)); sleep 5 & wait $!
           done
-      volumeMounts:
-        - name: redis-acl
-          mountPath: /etc/redis-secure/acl
-          readOnly: true
-        - name: sentinel-acl
-          mountPath: /etc/redis-secure/sentinel-acl
-          readOnly: true
       resources:
         requests: { cpu: 5m, memory: 8Mi }
         limits: { cpu: 50m, memory: 16Mi }
@@ -739,7 +380,9 @@ redis-ha:
   # "HAProxy mode"). In HAProxy mode clients ONLY talk to HAProxy (Linkerd +
   # NetworkPolicy); Redis/Sentinel only accept the Redis pods, HAProxy and the ops Jobs.
   # The customConfig below replaces the chart's built-in haproxy.cfg:
-  #  * health checks authenticate as `haproxy-user` (never `default`)
+  #  * health checks need NO credential: they run unauthenticated as the password-less,
+  #    probe-only `default` user (PING / INFO replication / SENTINEL get-master-addr-by-name),
+  #    so HAProxy holds no secret at all
   #  * init-state down    : no traffic to a server before its first successful check
   #                         (the built-in config briefly routes to replicas on start)
   #  * on-marked-down shutdown-sessions : client connections to a demoted master are
@@ -750,8 +393,6 @@ redis-ha:
   #                         (a broken config / auth never becomes Ready, so the
   #                         rollout stalls while the old pods keep serving)
   #  * TCP keepalive both sides, long tunnel timeout (idle pub/sub), maxconn bound
-  # The chart only injects $AUTH/$SENTINELAUTH into HAProxy, so haproxy-user's
-  # password is the `default-password` key (separate identity, shared secret).
   # ---------------------------------------------------------------------------
   haproxy:
     enabled: false
@@ -833,7 +474,6 @@ redis-ha:
       {{- $fullName := include "redis-ha.fullname" . }}
       {{- $replicas := int (toString .Values.replicas) }}
       {{- $masterGroupName := include "redis-ha.masterGroupName" . }}
-      {{- $user := "haproxy-user" }}
       {{- $v6 := .Values.haproxy.IPv6.enabled }}
       {{- $srv := printf "check inter %s fall %v rise 1 init-state down on-marked-down shutdown-sessions" .Values.haproxy.checkInterval .Values.haproxy.checkFall }}
       {{- $quorum := "" }}
@@ -884,8 +524,11 @@ redis-ha:
         mode tcp
         option tcp-check
         tcp-check connect
-        tcp-check send "AUTH {{ $user }} ${AUTH}"\r\n
+        {{- if $root.Values.auth }}
+        # Only during step 1 of the upgrade from 1.x (values-vault-migration.yaml).
+        tcp-check send "AUTH haproxy-user ${AUTH}"\r\n
         tcp-check expect string +OK
+        {{- end }}
         tcp-check send PING\r\n
         tcp-check expect string +PONG
         tcp-check send SENTINEL\ get-master-addr-by-name\ {{ $masterGroupName }}\r\n
@@ -905,8 +548,10 @@ redis-ha:
         mode tcp
         option tcp-check
         tcp-check connect
-        tcp-check send "AUTH {{ $user }} ${AUTH}"\r\n
+        {{- if .Values.auth }}
+        tcp-check send "AUTH haproxy-user ${AUTH}"\r\n
         tcp-check expect string +OK
+        {{- end }}
         tcp-check send PING\r\n
         tcp-check expect string +PONG
         tcp-check send info\ replication\r\n
@@ -933,8 +578,10 @@ redis-ha:
         balance leastconn
         option tcp-check
         tcp-check connect
-        tcp-check send "AUTH {{ $user }} ${AUTH}"\r\n
+        {{- if .Values.auth }}
+        tcp-check send "AUTH haproxy-user ${AUTH}"\r\n
         tcp-check expect string +OK
+        {{- end }}
         tcp-check send info\ replication\r\n
         # master_link_status only exists on replicas, so this also proves role:slave.
         tcp-check expect string master_link_status:up
@@ -952,3 +599,397 @@ redis-ha:
         http-request use-service prometheus-exporter if { path {{ .Values.haproxy.metrics.scrapePath }} }
         http-request deny
       {{- end }}
+
+# -----------------------------------------------------------------------------
+# ACL
+# -----------------------------------------------------------------------------
+acl:
+  # Every ACL artefact is rendered by the injected Vault Agent into its shared, memory-backed
+  # secrets volume (/vault/secrets, mounted into every container of the Redis pods):
+  #   users.acl            -> aclfile of every Redis node
+  #   sentinel-users.acl   -> aclfile of every Sentinel
+  #   redis-infra.conf     -> `include`d by redis.conf   (masteruser/masterauth)
+  #   sentinel-infra.conf  -> `include`d by sentinel.conf (auth-user/auth-pass, sentinel-user/pass)
+  # The injector's secrets volume (vault.hashicorp.com/secret-volume-path, default
+  # /vault/secrets). Must match the customConfigs below (validated).
+  mountPath: /vault/secrets
+
+  # Username convention, mirrors the Keycloak users: <prefix>.<namespace>.<sa-name>
+  usernamePrefix: system.serviceaccount
+
+  # Appended to EVERY catalog user after the generated rules (for example
+  # ["-scan", "-randomkey"] to stop key-name enumeration across tenants; see README pitfalls).
+  appUserExtraRules: []
+
+  # Catalog users on the SENTINELS (same username/password as on Redis) so that
+  # Sentinel-aware clients can discover the master.
+  #   auto  = only when HAProxy is disabled (in HAProxy mode clients never reach Sentinel)
+  #   true / false = force
+  sentinelClientAccess: auto
+  # Discovery only, from the Redis Sentinel docs, plus +switch-master notifications.
+  sentinelClientRules: >-
+    resetkeys resetchannels &+switch-master -@all +auth +hello +ping +role +command
+    +client|getname +client|id +client|setname +sentinel|get-master-addr-by-name
+    +sentinel|master +sentinel|masters +sentinel|myid +sentinel|replicas +sentinel|slaves
+    +sentinel|sentinels +subscribe +unsubscribe
+
+  # Rules of the infrastructure identities. Every line is prefixed with
+  # `reset on #<sha256>` (or `reset on nopass` for `default`) by the build Job. Change
+  # these only with care. The reload Job runs an ACL DRYRUN preflight against a
+  # throw-away local redis-server and refuses to apply a file in which an infra user lost
+  # a command Sentinel/replication needs (guards against redis/redis#9772).
+  infraRules:
+    # --- Redis nodes ---------------------------------------------------------------
+    # `default` has NO password (`nopass`): the subchart's scripts can only read a password
+    # from a Kubernetes Secret, so they connect unauthenticated (redis-ha.auth: false).
+    # It is a probe-only identity: exactly what those scripts need (probes: PING/ROLE,
+    # preStop + split-brain-fix: INFO, split-brain reinit: SHUTDOWN) and the HAProxy
+    # health checks (PING, INFO replication). No keys, no channels, no CONFIG/ACL.
+    redisDefault: "resetkeys resetchannels -@all +ping +role +info +shutdown"
+    replicaUser: "resetkeys resetchannels -@all +psync +replconf +ping"
+    sentinelUser: >-
+      resetkeys resetchannels &__sentinel__:hello -@all +multi +slaveof +ping +exec
+      +subscribe +config|rewrite +role +publish +info +client|setname +client|kill +script|kill
+    # Only during the upgrade from chart 1.x (legacy Secrets present): old HAProxy pods
+    # still send `AUTH haproxy-user <password>`. Rendered `nopass`, removed automatically
+    # once the legacy Secrets are gone.
+    haproxyUser: "resetkeys resetchannels -@all +ping +info +role +auth"
+    # redis_exporter README ("Redis 8.8 and later") with +eval and wildcard +client
+    # removed (no scripting, no CLIENT KILL). Verified on a live cluster with ACL LOG.
+    exporterUser: >-
+      resetkeys resetchannels -@all +@connection +memory -readonly +strlen +config|get
+      +xinfo +pfcount -quit +zcard +type +xlen -readwrite -command +command|info
+      +client|list +client|info +client|setname +client|getname +client|id -wait +scard
+      +llen +hlen +arcount +get +slowlog +cluster|info +cluster|slots +cluster|nodes
+      -hello -echo +info +latency +scan -reset -auth -asking
+    # Used by the reload / drift Jobs and the test scripts.
+    aclAdmin: >-
+      resetkeys resetchannels -@all +ping +info +role +acl|load +acl|list +acl|getuser
+      +acl|setuser +acl|log +acl|dryrun +acl|whoami +acl|users +config|get +config|set
+      +config|rewrite +client|list +client|kill +client|setname
+    # --- Sentinels -------------------------------------------------------------------
+    # Sentinel `default` (nopass, see redisDefault). Chart scripts: liveness PING,
+    # lib.sh get-master-addr-by-name, init/preStop SENTINEL FAILOVER, split-brain-fix
+    # SENTINEL RESET. HAProxy health checks: get-master-addr-by-name.
+    sentinelDefault: >-
+      resetkeys resetchannels -@all +ping +sentinel|get-master-addr-by-name
+      +sentinel|failover +sentinel|reset
+    # Sentinel -> Sentinel links (`sentinel sentinel-user/sentinel-pass`). Commands a
+    # Sentinel sends to its peers: AUTH, CLIENT SETNAME, PING, PUBLISH hello,
+    # SENTINEL IS-MASTER-DOWN-BY-ADDR.
+    sentinelPeer: >-
+      resetkeys resetchannels &__sentinel__:hello -@all +ping +publish +client|setname
+      +sentinel|is-master-down-by-addr
+    sentinelHaproxy: "resetkeys resetchannels -@all +ping +sentinel|get-master-addr-by-name"
+    # DR backup (dr.backup.enabled): `redis-cli --rdb` = REPLCONF rdb-only + SYNC, plus
+    # ROLE/INFO to pick the freshest replica. Verified with ACL LOG on Redis 8.8.
+    # SYNC streams the WHOLE dataset: treat backup-password like a read-all credential.
+    backupUser: "resetkeys resetchannels -@all +ping +role +info +sync +replconf"
+    sentinelAclAdmin: >-
+      resetkeys resetchannels -@all +ping +info +role +acl|load +acl|list +acl|getuser
+      +acl|setuser +acl|log +acl|dryrun +acl|whoami +acl|users +client|list +client|setname
+      +sentinel|master +sentinel|masters +sentinel|replicas +sentinel|sentinels
+      +sentinel|ckquorum +sentinel|get-master-addr-by-name +sentinel|failover +sentinel|set
+      +sentinel|config +sentinel|myid +sentinel|info-cache
+
+  reload:
+    # Hook Job that waits for the injected Vault Agent to render the new files in every Redis pod,
+    # switches runtime auth, runs ACL LOAD on every node through the headless service and
+    # verifies ACL LIST is identical everywhere. No pod restarts.
+    enabled: true
+    timeoutSeconds: 600
+    backoffLimit: 1
+  driftCheck:
+    enabled: true
+    schedule: "*/15 * * * *"
+  # Applies Vault-side changes WITHOUT a deploy: password rotations
+  # (scripts/rotate-password.sh), a password a team pre-provisioned in Vault, a deleted
+  # infra password (regenerated). Runs the build + reload steps; exits early when the
+  # rendered ACL revision is unchanged.
+  sync:
+    enabled: true
+    schedule: "*/10 * * * *"
+
+# -----------------------------------------------------------------------------
+# Declarative user catalog: one Redis ACL user per Kubernetes ServiceAccount.
+# Username: <acl.usernamePrefix>.<namespace>.<serviceAccount>
+# -----------------------------------------------------------------------------
+# - namespace: orders                 # concrete namespace. Wildcards are REJECTED.
+#   serviceAccount: orders-api
+#   # Credentials live in Vault at <kv.path>/clients/<namespace>/<serviceAccount>
+#   # (username, password, connection info). The password is generated there ONCE; to
+#   # bring your own, write `password` to that path before the first sync. The workload
+#   # reads it with its own ServiceAccount (Vault role <rolePrefix>-clients).
+#   # Upgrade from chart 1.x only: the old Secrets the password is imported from.
+#   passwordSecret: { name: redis-acl-orders-api, key: password }
+#   credentialsSecret: redis-acl-orders-api   # default: redis-acl-<serviceAccount>
+#   scripting: false                          # true -> +@scripting (minus SCRIPT FLUSH/FUNCTION mgmt) instead of -@scripting
+#   extraRules: []                            # appended verbatim, e.g. ["+role"]
+#   redis:
+#     - keyPrefix: "orders:"
+#       access: [read, write]                 # read -> %R~  write -> %W~  both -> ~
+#     - channel: "orders.events.*"
+#       access: [publish, subscribe]
+aclUsers: []
+
+# -----------------------------------------------------------------------------
+# GitOps project files: the SAME files that drive Keycloak (keycloak-config-gitops/
+# project-*.yaml), passed with `-f`. Only roles.redis is read; other roles are ignored.
+#   projects:
+#     orders:
+#       namespaces: [orders]            # static: user system.serviceaccount.orders.<service>
+#       dynamicNamespaces: [orders]     # runtime: namespace orders-<ID> + SA <service>-<ID>
+#       services:                       #   (same <ID>; e.g. orders-x7k2p / orders-api-x7k2p)
+#         - name: orders-api
+#           roles:
+#             redis:
+#               - keyPrefix: "orders:*:items:"   # * and ? allowed (Redis glob); "*" is appended
+#                 access: [read, write]
+#               - channel: "orders.events.*"
+#                 access: [publish]
+#               - scripting: true                # optional
+# Static entries behave exactly like aclUsers ("*" namespace patterns are Keycloak-only).
+# Dynamic entries are expanded by the ACL build step from the namespaces that exist when it
+# runs: one user + one Vault path (clients/<ns>/<sa>) per instance, removed again when the
+# namespace is gone. Whoever creates such a namespace runs a Job from the acl-sync CronJob
+# BEFORE deploying the workloads and waits for it (README "Dynamic namespaces").
+# -----------------------------------------------------------------------------
+projects: {}
+
+# -----------------------------------------------------------------------------
+# Vault: the only credential store (README "Credentials in Vault").
+# The Redis pods and the ops Jobs get their files from the Vault Agent INJECTOR
+# (annotations); the injector's own configuration supplies the Vault address, CA and the
+# agent image. Only the ACL build Job talks to the Vault HTTP API itself (it WRITES the
+# generated passwords and the ACL files), hence address/CA below.
+# One-time setup per release: vault/bootstrap.sh (policies + Kubernetes auth roles).
+# -----------------------------------------------------------------------------
+vault:
+  # Required. Used by the ACL build Job only (the agents use the injector's address).
+  address: ""
+  # PEM CA bundle of the Vault server certificate (public, not a secret). Empty = system CAs.
+  caCert: ""
+  # Vault Enterprise namespace (empty = none).
+  namespace: ""
+  auth:
+    # Kubernetes auth method mount (auth/<mount>).
+    mount: kubernetes
+    # Audience of the projected ServiceAccount tokens this chart's pods log in with.
+    # Must equal the roles' `audience` (bootstrap.sh) and redis-ha.extraVolumes[vault-token].
+    audience: vault
+    # Audience bound on the CLIENT role (catalog workloads). Empty = no audience check, so
+    # workloads that log in with their regular SA token (Vault Agent Injector, CSI) work.
+    clientAudience: ""
+    # Role/policy name prefix. Empty = redis-ha-secure-<namespace>-<release>.
+    # Roles: <prefix>-build, -redis, -ops, -backup, -clients
+    rolePrefix: ""
+  kv:
+    # KV version 2 mount.
+    mount: secret
+    # Base path inside the mount. Empty = redis-ha-secure/<namespace>/<release>.
+    path: ""
+  agent:
+    # ConfigMap with the Redis pods' agent config (config.hcl / config-init.hcl), named in
+    # redis-ha.redis.podAnnotations[vault.hashicorp.com/agent-configmap] (validated).
+    configMapName: redis-ha-vault-agent
+    # How often the sidecar re-reads static (KV) secrets. Bounds how long an ACL change
+    # takes to reach the pods (the reload Job waits for it).
+    renderInterval: 15s
+    # Injected agent containers of the chart's Jobs (vault.hashicorp.com/agent-*-cpu/mem).
+    resources:
+      requests: { cpu: 10m, memory: 32Mi }
+      limits: { cpu: 200m, memory: 64Mi }
+  # Upgrade path from the former Kubernetes-Secret based design (chart 1.x). Automatic:
+  #  * the build Job imports the existing passwords into Vault (only where Vault has none),
+  #    so no password changes and no client is interrupted
+  #  * the reload Job applies the new ACLs at runtime to pods still on the old template
+  #  * a post-install/post-upgrade Job deletes the old Secrets once every Redis pod runs
+  #    the Vault-based template (and HAProxy no longer references them)
+  # No-op on fresh installs (nothing to import).
+  legacy:
+    import: true
+    cleanup: true
+    # Per-app credential Secrets in the workload namespaces (redis-acl-<sa> / passwordSecret)
+    # are deleted only when this is true: set it once every workload reads its credentials
+    # from Vault (clients/<ns>/<sa>), otherwise those workloads lose their password.
+    deleteClientSecrets: false
+    infraSecret: redis-ha-infra-credentials
+    aclSecret: redis-ha-acl
+    drStorageSecret: redis-ha-dr-storage
+    # Old infra Secret key per identity.
+    keys:
+      acl-admin: acl-admin-password
+      exporter-user: exporter-password
+      replica-user: replica-password
+      sentinel-user: sentinel-user-password
+      sentinel-peer: sentinel-peer-password
+      backup-user: backup-password
+
+# -----------------------------------------------------------------------------
+# Jobs (ACL build / reload / drift check / sync)
+# -----------------------------------------------------------------------------
+jobs:
+  # ACL build / legacy cleanup / wait-for-mount (bash, curl, jq, kubectl).
+  # Registry: global.imageRegistry if set, else kubectlImage.registry.
+  kubectlImage:
+    registry: docker.io
+    repository: alpine/k8s
+    tag: "1.35.10"
+    pullPolicy: IfNotPresent
+  # The reload/drift Jobs use the same (patched) Redis image as the cluster
+  # (redis-ha.image) so redis-cli matches the server.
+  activeDeadlineSeconds: 900
+  ttlSecondsAfterFinished: 86400
+  # Linkerd injection. Jobs talk to meshed Redis pods, so they must be meshed too. Native
+  # sidecars (Kubernetes >= 1.29) let the Job complete while the proxy is still running.
+  # The Vault Agent Injector annotations (pre-populate only) are added by the chart.
+  podAnnotations:
+    linkerd.io/inject: enabled
+    config.linkerd.io/proxy-enable-native-sidecar: "true"
+    # Vault traffic bypasses the proxy: the injected vault-agent-init runs first, before
+    # the proxy exists. Must list the Vault port (vault.address).
+    config.linkerd.io/skip-outbound-ports: "8200"
+  resources:
+    requests: { cpu: 50m, memory: 64Mi }
+    limits: { cpu: 500m, memory: 128Mi }
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    fsGroup: 65532
+    seccompProfile: { type: RuntimeDefault }
+  containerSecurityContext:
+    runAsNonRoot: true
+    readOnlyRootFilesystem: true
+    allowPrivilegeEscalation: false
+    capabilities: { drop: [ALL] }
+    seccompProfile: { type: RuntimeDefault }
+  nodeSelector: {}
+  tolerations: []
+
+# -----------------------------------------------------------------------------
+# NetworkPolicy (replaces the chart's own, which is disabled in redis-ha)
+# -----------------------------------------------------------------------------
+networkPolicy:
+  enabled: true
+  # Client namespaces are derived from aclUsers. Add more here (for example namespaces
+  # that only use Sentinel discovery through another workload).
+  extraClientNamespaces: []
+  monitoring:
+    # Peers allowed to scrape the exporter (9121) and the Linkerd proxy metrics (4191).
+    from:
+      - namespaceSelector:
+          matchLabels:
+            kubernetes.io/metadata.name: monitoring
+  egress:
+    enabled: true
+    dns:
+      - namespaceSelector:
+          matchLabels:
+            kubernetes.io/metadata.name: kube-system
+        podSelector:
+          matchLabels:
+            k8s-app: kube-dns
+    # Ports the DNS pods listen on (NetworkPolicy matches the POD port, not the Service
+    # port). OpenShift DNS pods listen on 5353 (values-openshift.yaml).
+    dnsPorts: [53]
+    # Linkerd control plane (identity 8080, destination 8086, policy 8090).
+    linkerdControlPlane:
+      - namespaceSelector:
+          matchLabels:
+            kubernetes.io/metadata.name: linkerd
+    # Vault (the injected Vault Agents in the Redis pods). For a Vault outside the cluster
+    # use an ipBlock. [] = any destination on vaultPorts.
+    vault:
+      - namespaceSelector:
+          matchLabels:
+            kubernetes.io/metadata.name: vault
+    vaultPorts: [8200]
+
+# -----------------------------------------------------------------------------
+# Linkerd authorization policy (Server / MeshTLSAuthentication / AuthorizationPolicy).
+# Pod injection itself is done with the annotations in redis-ha.*.podAnnotations / jobs.
+# -----------------------------------------------------------------------------
+linkerd:
+  # Renders Server / MeshTLSAuthentication / AuthorizationPolicy (+ NetworkAuthentication).
+  # Pod injection itself is configured in redis-ha.redis.podAnnotations below. The chart
+  # fails rendering if they disagree.
+  enabled: true
+  serverApiVersion: policy.linkerd.io/v1beta3
+  policyApiVersion: policy.linkerd.io/v1alpha1
+  # Extra identities allowed on 6379/26379 in addition to the aclUsers ServiceAccounts.
+  extraClients: []   # - { name: debug-tools, namespace: platform }
+  # Operator tooling that must reach the Redis/Sentinel pods DIRECTLY (6379/26379, like the
+  # ops Jobs), e.g. an admin console. Authorization still comes from Redis ACLs (acl-admin).
+  extraIntraClients: []   # - { name: redis-console, namespace: redis }
+  monitoring:
+    # Meshed Prometheus ServiceAccounts allowed to scrape 9121.
+    serviceAccounts: []   # - { name: prometheus-k8s, namespace: monitoring }
+    # For an UNmeshed Prometheus: source CIDRs (NetworkAuthentication).
+    networks: []          # - cidr: 10.0.0.0/8
+
+# -----------------------------------------------------------------------------
+# Disaster recovery (README "Disaster recovery"). Replication and Sentinel protect
+# against pod/node loss only. A FLUSHALL, a bad deploy, a lost namespace or a lost
+# cluster reaches every replica, so data needs off-cluster, point-in-time copies.
+# -----------------------------------------------------------------------------
+dr:
+  storage:
+    # rclone "<remote>:<bucket>/<path>". The remote is defined ONLY by RCLONE_CONFIG_* keys
+    # stored in Vault at <kv.path>/dr-storage (rendered as env vars into the backup Job and,
+    # while restoring, the Redis pods; keys must match ^RCLONE_[A-Z0-9_]+$), for example (S3):
+    #   RCLONE_CONFIG_S3_TYPE=s3  RCLONE_CONFIG_S3_PROVIDER=AWS  RCLONE_CONFIG_S3_ENV_AUTH=false
+    #   RCLONE_CONFIG_S3_ACCESS_KEY_ID=...  RCLONE_CONFIG_S3_SECRET_ACCESS_KEY=...
+    #   RCLONE_CONFIG_S3_REGION=eu-west-1  RCLONE_CONFIG_S3_SERVER_SIDE_ENCRYPTION=aws:kms
+    # Client-side encryption: add an rclone `crypt` remote on top (RCLONE_CONFIG_ENC_TYPE=crypt,
+    # RCLONE_CONFIG_ENC_REMOTE=s3:bucket/redis/prod, RCLONE_CONFIG_ENC_PASSWORD=<rclone obscure>)
+    # and set remote: "enc:". Keep the crypt password in your secret store, NOT only in this cluster.
+    remote: ""
+    # Backup Job image. Registry: global.imageRegistry if set, else image.registry.
+    image:
+      registry: docker.io
+      repository: rclone/rclone
+      tag: "1.76.0"
+      pullPolicy: IfNotPresent
+    # NetworkPolicy egress from the Redis pods to the object store, used only while
+    # dr.restore.enabled (the backup Job pods are not selected by any policy).
+    # Example: [{ ipBlock: { cidr: 52.218.0.0/17 } }]. Empty = any destination on egressPorts.
+    egressTo: []
+    egressPorts: [443]
+  backup:
+    enabled: false
+    # RPO for "everything is lost" = this interval (replication covers everything else).
+    schedule: "7 * * * *"
+    timeZone: ""
+    # replica: snapshot only from a connected replica (no fork on the master); fail otherwise.
+    # any:     fall back to the master when no replica is connected.
+    source: replica
+    snapshotTimeoutSeconds: 1800
+    activeDeadlineSeconds: 3600
+    retention:
+      # Delete backups older than `days` (0 = never; use bucket lifecycle / Object Lock),
+      # but always keep the newest `keepLast`, so failing backups never prune the last good ones.
+      days: 14
+      keepLast: 24
+    # One RDB. Usually 20-50 % of used_memory.
+    spoolSizeLimit: 20Gi
+    resources:
+      snapshot:
+        requests: { cpu: 50m, memory: 64Mi }
+        limits: { cpu: "1", memory: 256Mi }
+      upload:
+        requests: { cpu: 50m, memory: 128Mi }
+        limits: { cpu: "1", memory: 512Mi }
+    # Linkerd + Vault Agent injection (the vault.hashicorp.com/* annotations are added by the chart).
+    podAnnotations:
+      linkerd.io/inject: enabled
+      config.linkerd.io/proxy-enable-native-sidecar: "true"
+  restore:
+    # Bootstrap restore of an EMPTY cluster (new cluster, or PVCs deleted). Use
+    # values-dr-restore.yaml: it also adds the dr-restore-* init containers to every Redis pod.
+    # Pods that already have data are never touched.
+    enabled: false
+    # Explicit backup id (directory under dr.storage.remote, see <remote>/LATEST).
+    backupId: ""
+    # Fixed name: the subchart does not template extraInitContainers.
+    configMapName: redis-ha-dr-restore

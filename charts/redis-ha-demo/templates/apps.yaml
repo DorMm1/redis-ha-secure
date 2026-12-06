@@ -31,6 +31,10 @@ spec:
       annotations:
         checksum/code: {{ printf "%s%s" ($.Files.Get "files/app.py") ($.Files.Get "files/resp.py") | sha256sum | trunc 16 }}
         {{- toYaml $.Values.demo.podAnnotations | nindent 8 }}
+        {{- if .creds }}
+        # Credentials from Vault (clients/<ns>/<sa>), read with this pod's own ServiceAccount.
+        {{- include "demo.vaultAnnotations" (dict "root" $ "name" .name) | nindent 8 }}
+        {{- end }}
     spec:
       serviceAccountName: {{ .name }}
       automountServiceAccountToken: false
@@ -52,16 +56,11 @@ spec:
           securityContext: {{- include "demo.containerSecurityContext" $ | nindent 12 }}
           volumeMounts:
             - { name: code, mountPath: /app, readOnly: true }
-            {{- if .creds }}
-            - { name: creds, mountPath: /creds, readOnly: true }
-            {{- end }}
       volumes:
         - name: code
           configMap: { name: redis-demo-code }
         {{- if .creds }}
-        # Written by redis-ha-secure's ACL build Job (username, password, redis-address).
-        - name: creds
-          secret: { secretName: redis-acl-{{ .name }} }
+        {{- include "demo.vaultVolumes" $ | nindent 8 }}
         {{- end }}
 ---
 apiVersion: v1

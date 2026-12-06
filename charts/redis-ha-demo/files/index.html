@@ -70,6 +70,14 @@
     <div class="kv" id="i-kv" style="margin-top:12px"></div>
   </section>
 
+  <section class="wide">
+    <h2>Dynamic namespaces (GitOps <code>projects.*.dynamicNamespaces</code>)</h2>
+    <div class="mute" id="dyn-rule"></div>
+    <div class="row" style="margin-top:8px" id="dyn-buttons"></div>
+    <pre id="dyn-out" class="mute">Create an instance: the dashboard plays the deployment app &mdash; namespace, then redis-ha-secure acl-sync (wait until the user is on every node), then the pods.</pre>
+    <div id="dyn-list"></div>
+  </section>
+
   <section>
     <h2>Actions</h2>
     <div class="row">
@@ -87,7 +95,7 @@
       <select id="who">
         <option value="orders-api">orders-api (rw orders:*)</option>
         <option value="report-reader">report-reader (r orders:*, w reports:*)</option>
-        <option value="default">default (phase 2: probe-only)</option>
+        <option value="default">default (password-less, probe-only)</option>
         <option value="wrong-password">orders-api with a wrong password</option>
         <option value="anonymous">anonymous (no AUTH)</option>
       </select>
@@ -113,6 +121,7 @@
       <li><b>Backup:</b> <i>Backup now</i>. A replica is snapshotted, verified and uploaded.</li>
       <li><b>Disaster:</b> <i>rogue deploy</i>. All orders vanish on <u>every</u> node: HA replicates mistakes.</li>
       <li><b>Restore:</b> run the command shown under Backups. The cluster is rebuilt from the backup, back to that point in time.</li>
+      <li><b>Dynamic namespace:</b> <i>Create cart-&lt;ID&gt;</i>. acl-sync creates the Redis user + Vault credentials for <code>cart-api-&lt;ID&gt;</code> before the pod starts; the impostor <code>cart-api</code> (no ID) is refused by Vault. <i>Delete</i> revokes both.</li>
     </ol>
   </section>
 
@@ -185,6 +194,57 @@ async function refresh() {
   $("jobs").innerHTML = (s.jobs || []).map(j => `<div>${esc(j.name)}: <span class="${j.state === "succeeded" ? "ok" : j.state === "failed" ? "bad" : "warn"}">${esc(j.state || j.error)}</span></div>`).join("");
   $("restore-hint").textContent = b.latest ? `Restore (from the repo root):\n  demo/run-demo.sh restore ${b.latest}` : "";
   $("log").innerHTML = (s.events || []).map(e => `<div><span class="tag">${esc(e.kind)}</span>${new Date(e.at*1000).toLocaleTimeString()} &nbsp;${esc(e.msg)}</div>`).join("");
+  renderDynamic(s);
+}
+let dynButtons = "";
+async function dynCreate(prefix) {
+  $("dyn-out").textContent = "...";
+  const r = await post("/api/instances/create", {prefix});
+  $("dyn-out").innerHTML = `<span class="${r.ok ? "ok" : "bad"}">${esc(r.reply)}</span>`;
+}
+async function dynDelete(ns) {
+  if (!confirm(`Delete namespace ${ns}? Its Redis user and Vault credentials are revoked.`)) return;
+  const r = await post("/api/instances/delete", {namespace: ns});
+  $("dyn-out").innerHTML = `<span class="${r.ok ? "ok" : "bad"}">${esc(r.reply)}</span>`;
+}
+function renderDynamic(s) {
+  const dyn = s.dynamic || [];
+  if (!dyn.length) { $("dyn-rule").textContent = "No dynamicNamespaces in the project files."; return; }
+  const prefixes = [...new Set(dyn.map(d => d.prefix))];
+  $("dyn-rule").innerHTML = dyn.map(d => `project <b>${esc(d.project)}</b>: namespace <code>${esc(d.prefix)}-&lt;ID&gt;</code> + ServiceAccount <code>${esc(d.service)}-&lt;ID&gt;</code> (same ID) &rarr; ACL user <code>system.serviceaccount.${esc(d.prefix)}-&lt;ID&gt;.${esc(d.service)}-&lt;ID&gt;</code>`).join("<br>");
+  const b = prefixes.map(p => `<button onclick="dynCreate('${esc(p)}')">Create ${esc(p)}-&lt;ID&gt;</button>`).join("");
+  if (b !== dynButtons) { $("dyn-buttons").innerHTML = b; dynButtons = b; }
+  const users = s.dynamic_acl_users || {};
+  const want = s.nodes.filter(n => n.up).length;
+  const list = (s.instances || []).map(it => {
+    if (it.error) return `<div class="bad">${esc(it.error)}</div>`;
+    const ns = it.namespace;
+    const nsUsers = Object.entries(users).filter(([u]) => u.includes(`.${ns}.`));
+    const usersHtml = nsUsers.length ? nsUsers.map(([u, c]) => `<code>${esc(u)}</code> <span class="${c === want ? "ok" : "warn"}">on ${c}/${want} nodes</span>`).join("<br>")
+      : `<span class="mute">no ACL user</span>`;
+    const pods = it.pods.map(p => {
+      const st = p.stats || {}, ex = st.extra || {};
+      let verdict;
+      if (p.ready && st.ok !== undefined) {
+        const den = Object.entries(ex.denials || {}).map(([k, v]) => `<div class="mute">SET ${esc(k)} &rarr; <span class="${v.startsWith("ALLOWED") ? "bad" : "ok"}">${esc(v)}</span></div>`).join("");
+        verdict = `<span class="ok">&#10003; authenticated as <code>${esc(ex.user || "?")}</code></span> &middot; items <b>${esc(ex.items ?? "-")}</b> under <code>cart:${esc(ex.instance)}:items:*</code> &middot; orders:seq read = ${esc(ex.orders_seq_seen ?? "-")} &middot; errors ${st.errors}${den}`;
+      } else if (p.init) {
+        verdict = `<span class="ok">&#10007; no credentials</span> <span class="mute">(${esc(p.init)})</span>${p.init_log ? `<div class="mute">${esc(p.init_log)}</div>` : ""}`;
+      } else {
+        verdict = `<span class="warn">${esc(p.phase || "pending")}</span>`;
+      }
+      return `<tr><td><code>${esc(p.sa)}</code></td><td>${verdict}</td></tr>`;
+    }).join("");
+    const pr = it.progress;
+    const prog = pr ? `<div class="mute">${pr.steps.slice(-3).map(x => esc(x.msg)).join(" &rarr; ")}</div>` : "";
+    const stateCls = pr && pr.state === "failed" ? "bad" : (it.phase === "Active" ? "ok" : "warn");
+    return `<div class="node" style="margin-top:10px"><div class="row"><b>${esc(ns)}</b>
+        <span class="${stateCls}">${esc(it.phase)}${pr ? " &middot; " + esc(pr.state) : ""}</span>
+        ${it.phase === "Active" ? `<button class="chip danger" onclick="dynDelete('${esc(ns)}')">Delete</button>` : ""}</div>${prog}
+      <div class="kv"><div>Redis ACL</div><div>${usersHtml}</div></div>
+      <table style="margin-top:6px"><tr><th>ServiceAccount</th><th>result</th></tr>${pods}</table></div>`;
+  }).join("");
+  $("dyn-list").innerHTML = list || `<div class="mute" style="margin-top:8px">No instances. Live dynamic ACL users: ${Object.keys(users).length}</div>`;
 }
 refresh(); setInterval(refresh, 2000);
 </script>

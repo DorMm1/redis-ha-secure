@@ -13,6 +13,13 @@ VAULT_IMAGE=${VAULT_IMAGE:-docker.io/hashicorp/vault:1.21.4}
 VAULT_CHART_VERSION=${VAULT_CHART_VERSION:-0.35.0}
 INJECTOR_TAG=${INJECTOR_TAG:-1.7.2}
 
+# A persistent Vault (identity-manager demo/platform/vault, StatefulSet vault) owns this
+# namespace and Service: a dev server next to it would serve half of the requests.
+if kubectl -n "$VAULT_NS" get statefulset vault >/dev/null 2>&1; then
+  bad "a persistent Vault (statefulset ${VAULT_NS}/vault) is installed: not starting a dev server. Bootstrap with identity-manager demo/platform/vault/vault-exec.sh sh -s -- ... < vault/bootstrap.sh"
+  summary; exit 1
+fi
+
 kubectl apply -f - <<EOF >/dev/null
 apiVersion: v1
 kind: Namespace

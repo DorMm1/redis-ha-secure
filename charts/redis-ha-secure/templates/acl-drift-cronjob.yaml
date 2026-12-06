@@ -24,7 +24,7 @@ spec:
       ttlSecondsAfterFinished: {{ .Values.jobs.ttlSecondsAfterFinished }}
       template:
         metadata:
-          {{- include "redis-ha-secure.opsPodMeta" (dict "root" . "component" "acl-drift") | nindent 10 }}
+          {{- include "redis-ha-secure.opsPodMeta" (dict "root" . "component" "acl-drift" "agentConfig" (printf "%s-vault-agent-ops" $full)) | nindent 10 }}
         spec:
           {{- include "redis-ha-secure.opsPodSpec" (dict "root" . "mode" "report" "script" "acl-drift.sh") | nindent 10 }}
 {{- end }}

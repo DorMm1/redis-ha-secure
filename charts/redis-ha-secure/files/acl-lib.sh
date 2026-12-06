@@ -2,10 +2,11 @@
 # =============================================================================
 # acl-lib.sh - shared helpers for acl-reload.sh / acl-drift.sh (image: redis alpine)
 # Never echoes secret material: passwords are passed to redis-cli via REDISCLI_AUTH.
+# $ACL_DIR / $INFRA_DIR: /vault/secrets, rendered (memory) by the injected vault-agent-init.
 # =============================================================================
 : "${NAMESPACE:?}" "${FULLNAME:?}" "${REPLICAS:?}" "${MASTER_GROUP:?}" "${REDIS_PORT:?}" "${SENTINEL_PORT:?}"
-ACL_DIR=${ACL_DIR:-/acl}
-INFRA_DIR=${INFRA_DIR:-/infra}
+ACL_DIR=${ACL_DIR:-/vault/secrets}
+INFRA_DIR=${INFRA_DIR:-/vault/secrets}
 KEY_ACL_ADMIN=${KEY_ACL_ADMIN:-acl-admin-password}
 PF=/tmp/preflight
 PF_REDIS_PORT=16379
@@ -121,12 +122,13 @@ has_user() { grep -q "^user $2 " "$ACL_DIR/$1"; }
 # (silent failover breakage, redis/redis#9772).
 preflight_dryrun() {
   set -f # rules and commands contain glob characters
-  _demoted=false
-  if [ "${PHASE}" = "2" ] && [ "${DEMOTE_DEFAULT}" = "true" ]; then _demoted=true; fi
-  if [ "${PHASE}" = "2" ]; then
-    _su=sentinel-user _ru=replica-user _pu=sentinel-peer
-  else
-    _su=default _ru=default _pu=default
+  _su=sentinel-user _ru=replica-user _pu=sentinel-peer
+  # `default` has no password (the subchart's scripts cannot read one): it must be nopass
+  # AND probe-only, on Redis and on Sentinel.
+  if [ "${DEFAULT_NOPASS:-true}" = true ]; then
+    for _f in users.acl sentinel-users.acl; do
+      grep -E '^user default ' "$ACL_DIR/$_f" | grep -q ' nopass ' || die "preflight: default must be nopass in $_f"
+    done
   fi
   for c in "PING" "INFO" "ROLE" "MULTI" "EXEC" "SLAVEOF NO ONE" "SLAVEOF 10.0.0.1 6379" "CONFIG REWRITE" \
     "CLIENT SETNAME sentinel-x-cmd" "CLIENT KILL TYPE normal" "SCRIPT KILL" "PUBLISH __sentinel__:hello x" \
@@ -138,21 +140,20 @@ preflight_dryrun() {
     # shellcheck disable=SC2086
     dry redis allow "$_ru" $c
   done
-  # chart probes / preStop / split-brain-fix use `default`
-  for c in "PING" "ROLE" "INFO" "SHUTDOWN"; do
+  # chart probes / preStop / split-brain-fix / HAProxy health checks use `default`
+  for c in "PING" "ROLE" "INFO" "INFO replication" "SHUTDOWN"; do
     # shellcheck disable=SC2086
     dry redis allow default $c
   done
-  if [ "$_demoted" = true ]; then
-    for c in "GET k" "SET k v" "CONFIG GET maxmemory" "ACL LIST" "KEYS *" "FLUSHALL" "PUBLISH __sentinel__:hello x" "SLAVEOF NO ONE"; do
-      # shellcheck disable=SC2086
-      dry redis deny default $c
-    done
-    for c in "SENTINEL MASTERS" "SENTINEL SET $MASTER_GROUP quorum 1" "ACL LIST" "SENTINEL CONFIG GET *"; do
-      # shellcheck disable=SC2086
-      dry sentinel deny default $c
-    done
-  fi
+  for c in "GET k" "SET k v" "CONFIG GET maxmemory" "CONFIG SET maxmemory 1" "ACL LIST" "ACL SETUSER x on" "KEYS *" "SCAN 0" \
+    "FLUSHALL" "PUBLISH __sentinel__:hello x" "SUBSCRIBE __sentinel__:hello" "SLAVEOF NO ONE" "PSYNC ? -1" "SYNC" "CLIENT LIST" "EVAL return 1 0" "DEBUG SLEEP 0" "MODULE LIST"; do
+    # shellcheck disable=SC2086
+    dry redis deny default $c
+  done
+  for c in "SENTINEL MASTERS" "SENTINEL SET $MASTER_GROUP quorum 1" "ACL LIST" "SENTINEL CONFIG GET *" "SENTINEL CONFIG SET sentinel-pass x" "PUBLISH __sentinel__:hello x" "SENTINEL REMOVE $MASTER_GROUP"; do
+    # shellcheck disable=SC2086
+    dry sentinel deny default $c
+  done
   for c in "PING" "INFO" "CONFIG GET maxmemory" "CLIENT LIST" "SLOWLOG GET 10" "LATENCY LATEST"; do
     # shellcheck disable=SC2086
     dry redis allow exporter-user $c
@@ -193,16 +194,6 @@ preflight_dryrun() {
       dry sentinel deny "$_app" SENTINEL FAILOVER "$MASTER_GROUP"
     fi
   done
-  if has_user users.acl migration-user; then
-    for c in "RESTORE k 0 x REPLACE" "SET k v" "DEL k" "SELECT 1" "PING" "MULTI" "EXEC" "EXPIRE k 10" "XADD s * f v" "HSET h f v"; do
-      # shellcheck disable=SC2086
-      dry redis allow migration-user $c
-    done
-    for c in "FLUSHALL" "FLUSHDB" "CONFIG SET maxmemory 1" "ACL LIST" "PUBLISH __sentinel__:hello x" "EVAL return 1 0" "SLAVEOF NO ONE" "KEYS *" "SHUTDOWN"; do
-      # shellcheck disable=SC2086
-      dry redis deny migration-user $c
-    done
-  fi
   if has_user users.acl backup-user; then
     for c in "SYNC" "REPLCONF rdb-only 1" "ROLE" "INFO keyspace" "PING"; do
       # shellcheck disable=SC2086
@@ -214,5 +205,5 @@ preflight_dryrun() {
     done
   fi
   set +f
-  log "preflight: ACL DRYRUN checks passed (phase ${PHASE}, default demoted: ${_demoted})"
+  log "preflight: ACL DRYRUN checks passed (default: probe-only, nopass=${DEFAULT_NOPASS:-true})"
 }

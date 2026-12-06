@@ -3,7 +3,7 @@
 # acl-drift.sh - CronJob (image: redis alpine). Read-only.
 # Diffs ACL LIST of every Redis node / Sentinel against each other AND against the
 # expected file (normalised by loading it into a local throw-away instance), checks
-# the loaded revision marker and what kubelet has mounted. Exit 1 on drift so the
+# the loaded revision marker and what Vault Agent has rendered in every pod. Exit 1 on drift so the
 # Job fails (alert: RedisAclDriftCheckFailed).
 # =============================================================================
 set -eu
@@ -34,26 +34,24 @@ for i in $(node_ids); do
   pod="${FULLNAME}-server-${i}"
   mounted=$(grep "^${pod} " /shared/mounted.txt 2>/dev/null | cut -d' ' -f2- || true)
   [ "$mounted" = "acl-revision users=${EXP_R} sentinel=${EXP_S}" ] \
-    || report "${pod}: mounted ACL revision is not the Secret's (${mounted:-no report}). Kubelet propagation pending or acl-watch down."
+    || report "${pod}: rendered ACL revision is not Vault's (${mounted:-no report}). Vault Agent render pending/failing or acl-watch down."
 
   if d=$(acl_digest "$h" "$REDIS_PORT"); then
-    [ "$d" = "$EXPECTED_REDIS_DIGEST" ] || report "${pod}: redis ACL LIST differs from the Secret's users.acl"
+    [ "$d" = "$EXPECTED_REDIS_DIGEST" ] || report "${pod}: redis ACL LIST differs from Vault's users.acl"
     rcli "$h" "$REDIS_PORT" ACL LIST | grep -q "^user acl-revision .*#${EXP_R}" \
       || report "${pod}: redis has not loaded the current revision (run the reload Job)"
   else
     report "${pod}: redis unreachable as acl-admin"
   fi
   if d=$(acl_digest "$h" "$SENTINEL_PORT"); then
-    [ "$d" = "$EXPECTED_SENTINEL_DIGEST" ] || report "${pod}: sentinel ACL LIST differs from the Secret's sentinel-users.acl"
+    [ "$d" = "$EXPECTED_SENTINEL_DIGEST" ] || report "${pod}: sentinel ACL LIST differs from Vault's sentinel-users.acl"
   else
     report "${pod}: sentinel unreachable as acl-admin"
   fi
-  # Runtime auth must never have fallen back to the default user in phase 2.
-  if [ "${PHASE}" = "2" ]; then
-    client_users "$h" "$REDIS_PORT" sentinel- | grep -qx default && report "${pod}: a Sentinel is authenticated as 'default'"
-    [ "$(rcli "$h" "$REDIS_PORT" CONFIG GET masteruser | sed -n 2p | tr -d '\r')" = "replica-user" ] \
-      || report "${pod}: masteruser is not replica-user"
-  fi
+  # Runtime auth must never fall back to the (password-less, probe-only) default user.
+  client_users "$h" "$REDIS_PORT" sentinel- | grep -qx default && report "${pod}: a Sentinel is authenticated as 'default'"
+  [ "$(rcli "$h" "$REDIS_PORT" CONFIG GET masteruser | sed -n 2p | tr -d '\r')" = "replica-user" ] \
+    || report "${pod}: masteruser is not replica-user"
 done
 
 if [ "$drift" -eq 0 ]; then

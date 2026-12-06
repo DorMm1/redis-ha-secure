@@ -36,13 +36,16 @@ else:
     if rb["roleRef"]["name"] != "system:openshift:scc:nonroot-v2":
         problems.append(f"SCC RoleBinding roleRef {rb['roleRef']['name']}")
     subjects = {s["name"] for s in rb["subjects"]}
-    for sa in (full, f"{full}-haproxy", f"{full}-acl-ops", f"{full}-dr-backup"):
+    for sa in (full, f"{full}-haproxy", f"{full}-acl-ops", f"{full}-acl-sync", f"{full}-dr-backup"):
         if sa not in subjects:
             problems.append(f"SA {sa} not bound to the SCC (subjects: {sorted(subjects)})")
 
 hook_rb = find("RoleBinding", f"{full}-acl-build-scc")
 if not hook_rb or "pre-install" not in (hook_rb["metadata"].get("annotations") or {}).get("helm.sh/hook", ""):
     problems.append("ACL build hook SA has no hook-scoped SCC RoleBinding")
+cleanup_rb = find("RoleBinding", f"{full}-legacy-cleanup-scc")
+if not cleanup_rb or "post-install" not in (cleanup_rb["metadata"].get("annotations") or {}).get("helm.sh/hook", ""):
+    problems.append("legacy-cleanup hook SA has no hook-scoped SCC RoleBinding")
 
 np = find("NetworkPolicy", f"{full}-server")
 dns = [r for r in np["spec"]["egress"] if any(5353 == p["port"] for p in r.get("ports", []))]

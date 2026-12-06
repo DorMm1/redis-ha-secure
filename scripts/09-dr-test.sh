@@ -8,7 +8,9 @@
 #       backup is absent (point in time); streams/hashes/lists/TTLs/ACL users all work
 #    d) idempotency: a restarted pod with data skips the restore
 #    e) overlay removed (rolling restart): data kept; a new backup succeeds
-# Object store: `rclone serve s3` in namespace dr-test (emptyDir), created here.
+# Object store: `rclone serve s3` in namespace dr-test (emptyDir), created here (a stand-in
+# for the external object store; its own fixture Secret is not part of the release).
+# Storage credentials of the release: Vault <kv.path>/dr-storage only.
 source "$(dirname "$0")/lib.sh"
 EXTRA_VALUES="$EXTRA_VALUES $ROOT/scripts/ci/values-dr-test.yaml"
 mapfile -t VALUES < <(helm_values)
@@ -20,8 +22,8 @@ admin_pw >/dev/null 2>&1 || true
 
 store() { kubectl -n "$STORE_NS" exec deploy/drstore -- "$@"; }
 keyspace() { admin_redis "$1" INFO keyspace | tr -d '\r' | grep '^db0:' | sed 's/,expires.*//'; }
-export STORE_NS REPLICAS MASTER_GROUP INFRA_SECRET ADMIN_PW
-export -f store keyspace admin_redis admin_pw cli_as pod secret_val client master_index
+export STORE_NS REPLICAS MASTER_GROUP ADMIN_PW
+export -f store keyspace admin_redis admin_pw cli_as pod vault_val client master_index
 run_backup() { # <job-name> -> prints the backup id
   kubectl -n "$NS" create job --from="cronjob/${FULL}-dr-backup" "$1" >/dev/null
   if ! kubectl -n "$NS" wait --for=condition=complete "job/$1" --timeout=300s >/dev/null; then
@@ -65,11 +67,9 @@ spec: { selector: { app: drstore }, ports: [{ port: 8080, targetPort: 8080 }] }
 EOF
 kubectl apply -f "$TMP/store.yaml" >/dev/null
 check "object store ready" kubectl -n "$STORE_NS" rollout status deploy/drstore --timeout=180s
-kubectl -n "$NS" create secret generic redis-ha-dr-storage \
-  --from-literal=RCLONE_CONFIG_S3_TYPE=s3 --from-literal=RCLONE_CONFIG_S3_PROVIDER=Other \
-  --from-literal=RCLONE_CONFIG_S3_ENDPOINT="http://drstore.$STORE_NS.svc:8080" \
-  --from-literal=RCLONE_CONFIG_S3_ACCESS_KEY_ID="$AK" --from-literal=RCLONE_CONFIG_S3_SECRET_ACCESS_KEY="$SK" \
-  --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+printf '{"RCLONE_CONFIG_S3_TYPE":"s3","RCLONE_CONFIG_S3_PROVIDER":"Other","RCLONE_CONFIG_S3_ENDPOINT":"http://drstore.%s.svc:8080","RCLONE_CONFIG_S3_ACCESS_KEY_ID":"%s","RCLONE_CONFIG_S3_SECRET_ACCESS_KEY":"%s"}' "$STORE_NS" "$AK" "$SK" \
+  | kubectl -n "$VAULT_NS" exec -i deploy/vault -- vault kv put "$KV_MOUNT/$KV_BASE/dr-storage" - >/dev/null \
+  && ok "storage credentials written to Vault $KV_BASE/dr-storage (no Kubernetes Secret)" || bad "could not write dr-storage to Vault"
 
 info "enable dr.backup (helm upgrade)"
 if helm upgrade --install "$RELEASE" "$CHART" -n "$NS" "${VALUES[@]}" --wait --timeout 15m >/dev/null; then ok "helm upgrade with dr.backup"; else bad "helm upgrade with dr.backup"; summary; exit 1; fi
@@ -102,6 +102,7 @@ check "snapshot verified by redis-check-rdb" bash -c "kubectl -n $NS logs $J -c 
 check "remote has dump.rdb + backup.meta + SHA256SUMS" bash -c "store ls /store/redis-dr/redis/$ID | sort | tr '\n' ' ' | grep -q 'SHA256SUMS backup.meta dump.rdb'"
 check "remote LATEST = $ID" bash -c "[ \"\$(store cat /store/redis-dr/redis/LATEST | tr -d '\r\n')\" = $ID ]"
 check "remote checksums verify" store sh -c "cd /store/redis-dr/redis/$ID && sha256sum -c SHA256SUMS"
+check "backup Job: storage + backup-user credentials rendered from Vault, no Secret reference" bash -c "kubectl -n $NS get cronjob ${FULL}-dr-backup -o json | grep -q 'vault-agent-backup' && ! kubectl -n $NS get cronjob ${FULL}-dr-backup -o json | grep -qE '\"secretKeyRef\"|\"secretRef\"'"
 check "no ACL denials for backup-user" bash -c 'for i in $(seq 0 $((REPLICAS - 1))); do admin_redis $i ACL LOG 100 | grep -q backup-user && exit 1; done; true'
 client orders SET orders:dr:after "written after the backup" >/dev/null
 
@@ -153,6 +154,6 @@ check "LATEST advanced to $ID2" bash -c "[ \"\$(store cat /store/redis-dr/redis/
 
 if [ "${KEEP_STORE:-0}" != 1 ]; then
   kubectl delete namespace "$STORE_NS" --wait=false >/dev/null
-  kubectl -n "$NS" delete secret redis-ha-dr-storage >/dev/null
+  kubectl -n "$VAULT_NS" exec deploy/vault -- vault kv metadata delete "$KV_MOUNT/$KV_BASE/dr-storage" >/dev/null
 fi
 summary

@@ -7,6 +7,12 @@ set -eu
 : "${DR_REMOTE:?}" "${RETENTION_DAYS:?}" "${RETENTION_KEEP_LAST:?}"
 log() { printf '%s [dr-upload] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; }
 die() { log "ERROR: $*"; exit 1; }
+# Storage credentials: shell-quoted RCLONE_* exports rendered from Vault (dr-storage).
+[ -s "${RCLONE_ENV_FILE:?}" ] || die "no storage credentials at $RCLONE_ENV_FILE (Vault dr-storage)"
+set -a
+# shellcheck disable=SC1090
+. "$RCLONE_ENV_FILE"
+set +a
 
 remote=${DR_REMOTE%/}
 id=$(sed -n 's/^backup_id=//p' /spool/backup.meta)

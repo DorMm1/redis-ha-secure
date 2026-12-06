@@ -1,0 +1,29 @@
+# =============================================================================
+# Upgrade from chart 1.x (Kubernetes-Secret based) - STEP 1 of 2. README "Upgrading from 1.x".
+#
+#   step 1:  helm upgrade <release> charts/redis-ha-secure -n <ns> -f values.yaml \
+#              [-f values-haproxy.yaml] -f values-vault-migration.yaml -f <catalog> --wait
+#   step 2:  the same command WITHOUT this file.
+#
+# Why two steps: the subchart's probe/script ConfigMaps are shared by old and new pods and
+# switch at the same moment as the StatefulSet. Pods that still run the 1.x template run
+# Sentinel with `protected-mode yes`, which cannot be changed at runtime, so their `default`
+# user must keep its password until they restart. Step 1 therefore rolls every pod onto
+# the Vault-based template (Vault Agent, protected-mode no) while the subchart still reads
+# $AUTH from the EXISTING 1.x infra Secret and `default` keeps its 1.x password. Step 2
+# then makes `default` password-less at runtime (safe: every pod has protected-mode no),
+# rolls once more without any Secret reference, and the cleanup Job deletes the 1.x Secrets.
+#
+# Automatic in step 1: the build Job imports every 1.x password into Vault (nothing
+# changes for clients), the reload Job applies the ACLs to the 1.x pods at runtime.
+# A direct upgrade without this file is refused by the build Job before anything changes.
+# =============================================================================
+redis-ha:
+  # Temporary: the 1.x infra Secret (vault.legacy.infraSecret) still exists during step 1.
+  auth: true
+  existingSecret: redis-ha-infra-credentials
+  authKey: default-password
+  sentinel:
+    auth: true
+    existingSecret: redis-ha-infra-credentials
+    authKey: sentinel-default-password

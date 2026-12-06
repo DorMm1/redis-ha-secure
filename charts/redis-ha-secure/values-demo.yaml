@@ -1,15 +1,21 @@
-# Overrides for Docker Desktop's built-in Kubernetes (single node, Linkerd installed,
-# no Prometheus Operator, NetworkPolicy NOT enforced by its CNI). This is where the
-# Linkerd authorization path is validated (Linkerd enforces per-ServiceAccount access).
-linkerd:
-  enabled: true
-monitoring:
-  podMonitor:
-    enabled: false
-  prometheusRule:
-    enabled: false
+# =============================================================================
+# DEMO / TEST overlay: Docker Desktop's single-node Kubernetes with Linkerd, the
+# throw-away dev-mode Vault + Vault Agent Injector of scripts/ci/vault-dev.sh, and the
+# example catalog used by the test scripts. NOT for production.
+#
+#   scripts/ci/vault-dev.sh <ns>/<release>          # dev Vault + injector + bootstrap
+#   helm upgrade --install <release> charts/redis-ha-secure -n <ns> \
+#     -f charts/redis-ha-secure/values.yaml [-f charts/redis-ha-secure/values-haproxy.yaml] \
+#     -f charts/redis-ha-secure/values-demo.yaml
+#
+# Docker Desktop does not enforce NetworkPolicy (Linkerd enforces the authorization).
+# =============================================================================
+vault:
+  # Dev-mode Vault (plain HTTP) in namespace `vault`.
+  address: http://vault.vault.svc:8200
+
 redis-ha:
-  # single node: anti-affinity cannot be satisfied
+  # Single node: anti-affinity cannot be satisfied.
   hardAntiAffinity: false
   topologySpreadConstraints:
     enabled: false
@@ -33,6 +39,7 @@ redis-ha:
       initialDelaySeconds: 5
       periodSeconds: 5
       successThreshold: 1
+    # Faster failover for the demo (production: values.yaml).
     config:
       down-after-milliseconds: 5000
       failover-timeout: 60000
@@ -43,6 +50,8 @@ redis-ha:
     resources:
       requests: { cpu: 50m, memory: 64Mi }
       limits: { cpu: "1", memory: 128Mi }
+
+# Example catalog (the test scripts use these identities).
 aclUsers:
   - namespace: orders
     serviceAccount: orders-api
@@ -53,7 +62,6 @@ aclUsers:
         access: [publish, subscribe]
   - namespace: reporting
     serviceAccount: report-reader
-    passwordSecret: { name: reporting-redis, key: password }
     scripting: true
     redis:
       - keyPrefix: "orders:"

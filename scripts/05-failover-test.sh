@@ -34,12 +34,10 @@ for i in $(seq 0 $((REPLICAS - 1))); do
   [ "$(acl_digest "$i")" = "$before" ] && ok "redis node $i ACL LIST identical to pre-failover" || bad "redis node $i ACL LIST changed"
   [ "$(sentinel_acl_digest "$i")" = "$sbefore" ] && ok "sentinel $i ACL LIST identical" || bad "sentinel $i ACL LIST changed"
 done
-if [ "$PHASE" = 2 ]; then
-  reps=$(admin_redis "$new_idx" CLIENT LIST TYPE replica | tr -d '\r')
-  [ "$(grep -c ' user=replica-user ' <<<"$reps")" -eq 2 ] && ok "new master: replicas authenticated as replica-user" || bad "new master replica users: $(grep -o 'user=[^ ]*' <<<"$reps" | paste -sd,)"
-  grep -E 'name=sentinel-' <<<"$(admin_redis "$new_idx" CLIENT LIST | tr -d '\r')" | grep -q ' user=default ' \
-    && bad "a Sentinel uses default on the new master" || ok "new master: no Sentinel link uses default"
-fi
+reps=$(admin_redis "$new_idx" CLIENT LIST TYPE replica | tr -d '\r')
+[ "$(grep -c ' user=replica-user ' <<<"$reps")" -eq 2 ] && ok "new master: replicas authenticated as replica-user" || bad "new master replica users: $(grep -o 'user=[^ ]*' <<<"$reps" | paste -sd,)"
+grep -E 'name=sentinel-' <<<"$(admin_redis "$new_idx" CLIENT LIST | tr -d '\r')" | grep -q ' user=default ' \
+  && bad "a Sentinel uses default on the new master" || ok "new master: no Sentinel link uses default"
 
 info "app users after failover ($([ "$HAPROXY" = 1 ] && echo via HAProxy || echo via Sentinel discovery) from their own namespace)"
 ts=$(date +%s)

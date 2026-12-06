@@ -4,15 +4,17 @@ description: >-
   Hardened, GitOps-friendly wrapper around the DandyDeveloper redis-ha chart:
   Redis 8 + Sentinel (1 master, 2 replicas, 3 sentinels) with a declarative ACL
   catalog mapped 1:1 to Kubernetes ServiceAccounts, hot ACL reload without pod
-  restarts, Linkerd policies, NetworkPolicy and PrometheusRules.
+  restarts, Linkerd policies, NetworkPolicy and PrometheusRules. Every credential
+  lives in HashiCorp Vault (no Kubernetes Secrets), delivered by Vault Agent.
 type: application
-version: 1.0.0
+version: 2.0.0
 appVersion: "8.8.4"
 keywords:
   - redis
   - sentinel
   - acl
   - linkerd
+  - vault
 dependencies:
   - name: redis-ha
     # Pinned. Every key under `redis-ha:` in values.yaml was verified against

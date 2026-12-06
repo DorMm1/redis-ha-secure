@@ -5,11 +5,13 @@
 # Verifies the file (redis-check-rdb: structure + CRC64) and writes metadata + SHA256SUMS
 # into /spool for the upload container.
 set -eu
-: "${NAMESPACE:?}" "${FULLNAME:?}" "${REPLICAS:?}" "${REDIS_PORT:?}" "${SOURCE:?}" "${BACKUP_PASSWORD:?}"
+: "${NAMESPACE:?}" "${FULLNAME:?}" "${REPLICAS:?}" "${REDIS_PORT:?}" "${SOURCE:?}" "${BACKUP_PASSWORD_FILE:?}"
 log() { printf '%s [dr-snapshot] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; }
 die() { log "ERROR: $*"; exit 1; }
 
-export REDISCLI_AUTH="$BACKUP_PASSWORD"
+[ -s "$BACKUP_PASSWORD_FILE" ] || die "no backup-user password at $BACKUP_PASSWORD_FILE (rendered from Vault infra/backup-user)"
+REDISCLI_AUTH=$(cat "$BACKUP_PASSWORD_FILE")
+export REDISCLI_AUTH
 cli() { _h=$1; shift; redis-cli --no-auth-warning --user backup-user -h "$_h" -p "$REDIS_PORT" "$@"; }
 
 best=""; best_off=-1; master=""

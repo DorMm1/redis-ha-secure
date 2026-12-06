@@ -1,0 +1,50 @@
+redis-ha-secure 2.0.0 - container images (air-gapped install)
+================================================================
+
+Mirror every image below into your internal registry, keeping the repository path and
+dropping the source registry host, e.g.
+  public.ecr.aws/docker/library/redis:8.8.4-alpine -> <registry>/docker/library/redis:8.8.4-alpine
+  docker.io/alpine/k8s:1.35.10                     -> <registry>/alpine/k8s:1.35.10
+
+Then:
+  1. set global.imageRegistry: <registry>   (values.yaml)
+  2. the redis-ha subchart (DandyDeveloper 4.39.0) does NOT template image registries, so
+     rewrite the literal image references (values.yaml and values-dr-restore.yaml if used):
+       sed -i -E 's#(image|repository): (public\.ecr\.aws|quay\.io|docker\.io)/#\1: <registry>/#' \
+         charts/redis-ha-secure/values.yaml charts/redis-ha-secure/values-dr-restore.yaml
+     With global.imageRegistry set the chart REFUSES to render while any subchart image still
+     points elsewhere (scripts/01-lint-template.sh tests this).
+  3. images marked "chart helper" are composed by the chart as <global.imageRegistry>/<repository>:<tag>.
+  4. install the cluster-wide components (Vault Agent Injector, Linkerd) from the same registry
+     with their own charts' image values.
+
+-----------------------------------------------------------------------------------------------
+IMAGE                                              USED BY                                     VALUES KEY                                    REGISTRY
+-----------------------------------------------------------------------------------------------
+public.ecr.aws/docker/library/redis:8.8.4-alpine   Redis + Sentinel, config-init,              redis-ha.image.repository/tag                 rewrite (subchart)
+                                                   split-brain-fix, acl-watch sidecar,         redis-ha.extraContainers[acl-watch].image     rewrite (literal)
+                                                   ACL reload Job / drift + acl-apply CronJobs (follows redis-ha.image)                      rewrite (subchart)
+                                                   DR restore install init container           values-dr-restore.yaml extraInitContainers   rewrite (literal)
+public.ecr.aws/docker/library/haproxy:3.3.17-alpine HAProxy (values-haproxy.yaml)              redis-ha.haproxy.image.repository/tag         rewrite (subchart)
+quay.io/oliver006/redis_exporter:v1.97.0           redis-exporter sidecar                      redis-ha.extraContainers[redis-exporter].image rewrite (literal)
+docker.io/alpine/k8s:1.35.10                       ACL build hook, acl-sync CronJob,           jobs.kubectlImage.{registry,repository,tag}   chart helper
+                                                   legacy-cleanup Job, wait-for-mount init
+docker.io/rclone/rclone:1.76.0                     DR backup CronJob                           dr.storage.image.{registry,repository,tag}    chart helper
+                                                   DR restore fetch init container             values-dr-restore.yaml extraInitContainers   rewrite (literal)
+docker.io/koalaman/shellcheck:v0.11.0              `helm test` only                            redis-ha.configmapTest.image.repository/tag   rewrite (subchart)
+
+Injected at admission time (NOT rendered by this chart - mirror and configure in their charts):
+docker.io/hashicorp/vault:1.21.4                   vault-agent-init / vault-agent containers   Vault Helm chart: injector.agentImage
+                                                   (injected into Redis pods and Jobs)         (or annotation vault.hashicorp.com/agent-image)
+docker.io/hashicorp/vault-k8s:1.7.2                Vault Agent Injector webhook                Vault Helm chart: injector.image
+cr.l5d.io/linkerd/proxy:<linkerd version>          linkerd-proxy sidecar (+ linkerd-init /     Linkerd control-plane chart: proxy.image,
+cr.l5d.io/linkerd/proxy-init:<version>             CNI) on every meshed pod                    proxyInit.image (or config.linkerd.io/proxy-image)
+
+Disabled in values.yaml (only needed if you enable them):
+public.ecr.aws/docker/library/busybox              redis-ha.sysctlImage (disabled)             redis-ha.sysctlImage.registry/repository      rewrite (subchart)
+oliver006/redis_exporter (subchart exporter)       redis-ha.exporter (disabled; sidecar above) redis-ha.exporter.image                       rewrite (subchart)
+
+Demo / tests only (charts/redis-ha-demo, scripts/) - NOT needed in production:
+public.ecr.aws/docker/library/python:3.13-alpine   demo apps + dashboard                       redis-ha-demo demo.pythonImage
+docker.io/rclone/rclone:1.76.0                     demo S3 store                               redis-ha-demo demo.rcloneImage
+docker.io/hashicorp/vault:1.21.4                   dev-mode Vault server (scripts/ci/vault-dev.sh)

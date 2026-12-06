@@ -1,7 +1,7 @@
 # =============================================================================
 # OpenShift overlay (README "OpenShift"). Layer it like the others:
 #   helm upgrade --install redis charts/redis-ha-secure -n redis \
-#     -f values.yaml -f values-phase2.yaml [-f values-haproxy.yaml] -f values-openshift.yaml \
+#     -f values.yaml [-f values-haproxy.yaml] -f values-openshift.yaml \
 #     [-f values-edot.yaml]
 #
 # Cluster prerequisites (not managed by this chart):
@@ -16,13 +16,12 @@
 # other hardening (runAsNonRoot, readOnlyRootFilesystem, drop ALL, no privilege
 # escalation, seccomp RuntimeDefault) already matches nonroot-v2's requirements.
 # =============================================================================
-openshift:
-  enabled: true
-  scc:
-    bind: true
-    clusterRole: system:openshift:scc:nonroot-v2
-
 global:
+  openshift:
+    enabled: true
+    scc:
+      bind: true
+      clusterRole: system:openshift:scc:nonroot-v2
   compatibility:
     openshift:
       # The subchart would otherwise strip runAsUser/runAsGroup/fsGroup on OpenShift
@@ -46,11 +45,11 @@ networkPolicy:
 # -----------------------------------------------------------------------------
 # Without Linkerd (not the tested path): pods can run under the default restricted-v2
 # SCC with namespace-assigned UIDs instead. Use these overrides instead of the above:
-#   openshift: { enabled: true, scc: { bind: false } }
-#   global: { compatibility: { openshift: { adaptSecurityContext: force } } }
+#   global: { openshift: { enabled: true, scc: { bind: false } }, compatibility: { openshift: { adaptSecurityContext: force } } }
 #   linkerd: { enabled: false }
-#   redis-ha: { redis: { podAnnotations: { linkerd.io/inject: disabled } } }   # and HAProxy, jobs, migration, dr
+#   redis-ha: { redis: { podAnnotations: { linkerd.io/inject: disabled } } }   # and HAProxy, jobs, dr
 #   jobs: { podSecurityContext: { runAsUser: null, runAsGroup: null, fsGroup: null } }
 # The exporter / acl-watch sidecars and the DR restore init containers inherit the
-# pod-level UID, so they need no extra changes.
+# pod-level UID, so they need no extra changes. The injected Vault Agent containers run as
+# the injector's agent UID/GID (100/1000 by default): allowed by nonroot-v2.
 # -----------------------------------------------------------------------------

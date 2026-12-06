@@ -1,34 +1,46 @@
 #!/usr/bin/env bash
-# rotate-password.sh - password rotation for a catalog user through the
-# Secret + ACL LOAD path (no ACL SETUSER by hand, no pod restarts).
+# rotate-password.sh - dual-password rotation of a credential stored in Vault (KV v2).
+# No ACL SETUSER by hand, no pod restarts, no deploy: the acl-sync CronJob (or the next
+# deploy) rebuilds the ACL files from Vault and the reload step applies them everywhere.
 #
-#   step start  <ns> <secret>   password-previous := password, password := new
-#                               -> helm upgrade (build + reload hooks): BOTH accepted on every node
-#                                  (equivalent of `ACL SETUSER u >new` on every node)
-#   ...roll the workload so clients pick up the new password...
-#   step finish <ns> <secret>   delete password-previous
-#                               -> helm upgrade: old password rejected on every node
-#                                  (equivalent of `ACL SETUSER u <old` on every node)
+#   start  <kv-path>   password-previous := password, password := new random value
+#                      -> next acl-sync: BOTH accepted on every node
+#                         (equivalent of `ACL SETUSER u >new` on every node)
+#   ...the workload's Vault Agent re-renders the new password (restart it if it only
+#      reads the password at start)...
+#   finish <kv-path>   delete password-previous
+#                      -> next acl-sync: old password rejected on every node
 #
-# For pre-created (ESO) Secrets, do the same key changes in the secret store
-# (<key> and <key>-previous). For infra users use the infra Secret with keys
-# <name>-password / <name>-password-previous. The reload Job then also switches
-# masterauth / Sentinel auth-pass at runtime.
+# <kv-path> = <vault.kv.mount>/<vault.kv.path>/clients/<ns>/<sa>   catalog user
+#             <vault.kv.mount>/<vault.kv.path>/infra/<identity>    infra user (acl-admin,
+#             replica-user, sentinel-user, sentinel-peer, exporter-user, backup-user, ...)
+#   e.g. secret/redis-ha-secure/redis/redis/clients/orders/orders-api
+# Infra users: the reload step also switches masterauth / Sentinel auth-pass at runtime,
+# acl-admin falls back to password-previous, the exporter reloads its password file.
+#
+# Needs the `vault` CLI with VAULT_ADDR + a token allowed to patch that path, or
+# VAULT_CMD (e.g. VAULT_CMD="kubectl -n vault exec -i deploy/vault -- vault").
+# Secret values never appear on a command line: they travel as JSON on stdin.
 set -euo pipefail
 export MSYS_NO_PATHCONV=1
-step=${1:?start|finish} ns=${2:?namespace} sec=${3:?secret} key=${4:-password}
+step=${1:?start|finish} path=${2:?kv path, e.g. secret/redis-ha-secure/<ns>/<release>/clients/<ns>/<sa>}
+read -r -a VAULT <<<"${VAULT_CMD:-vault}"
+json_str() { local v=$1; v=${v//\\/\\\\}; v=${v//\"/\\\"}; printf '"%s"' "$v"; }
 case "$step" in
 start)
-  old=$(kubectl get secret -n "$ns" "$sec" -o "jsonpath={.data.$key}")
-  [ -n "$old" ] || { echo "no key $key in $ns/$sec" >&2; exit 1; }
-  new=$(head -c 96 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 40 | base64 | tr -d '\n')
-  kubectl patch secret -n "$ns" "$sec" --type merge -p "{\"data\":{\"${key}-previous\":\"${old}\",\"${key}\":\"${new}\"}}" >/dev/null
+  old=$("${VAULT[@]}" kv get -field=password "$path" | tr -d '\r') || { echo "cannot read $path" >&2; exit 1; }
+  [ -n "$old" ] || { echo "no 'password' at $path" >&2; exit 1; }
+  new=$(head -c 96 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 40)
+  printf '{"password": %s, "password-previous": %s}' "$(json_str "$new")" "$(json_str "$old")" \
+    | "${VAULT[@]}" kv patch "$path" - >/dev/null
   unset old new
-  echo "rotated $ns/$sec: '$key' is new, '${key}-previous' holds the old value. Now run helm upgrade (or re-sync), then roll the clients."
+  echo "rotated $path: 'password' is new, 'password-previous' holds the old value."
+  echo "The acl-sync CronJob applies it (or: kubectl create job --from=cronjob/<release>-redis-ha-acl-sync now), then roll the clients."
   ;;
 finish)
-  kubectl patch secret -n "$ns" "$sec" --type json -p "[{\"op\":\"remove\",\"path\":\"/data/${key}-previous\"}]" >/dev/null
-  echo "removed '${key}-previous' from $ns/$sec. Now run helm upgrade (or re-sync) to revoke the old password on every node."
+  # KV v2 patch is a JSON merge patch: null deletes the key.
+  printf '{"password-previous": null}' | "${VAULT[@]}" kv patch "$path" - >/dev/null
+  echo "removed 'password-previous' from $path. The next acl-sync revokes the old password on every node."
   ;;
-*) echo "usage: $0 start|finish <ns> <secret> [key]" >&2; exit 2 ;;
+*) echo "usage: $0 start|finish <kv-path>" >&2; exit 2 ;;
 esac

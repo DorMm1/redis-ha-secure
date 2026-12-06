@@ -1,33 +1,30 @@
 #!/usr/bin/env bash
 # 2. Deploy (or upgrade) and verify replication (INFO replication) and Sentinel health
 #    (SENTINEL MASTER / CKQUORUM), identical memory settings, ACL wiring, the reload Job,
-#    credential delivery and NetworkPolicy (allowed vs. non-catalog namespace).
-#   PHASE=1|2  EXTRA_VALUES=<file>  SKIP_DEPLOY=1 (verify only)
+#    credential delivery from Vault (no Kubernetes Secret anywhere) and NetworkPolicy
+#    (allowed vs. non-catalog namespace). Needs scripts/ci/vault-dev.sh <ns>/<release> first.
+#   EXTRA_VALUES=<file>  SKIP_DEPLOY=1 (verify only)
 source "$(dirname "$0")/lib.sh"
 CLIENT_IMAGE=${CLIENT_IMAGE:-public.ecr.aws/docker/library/redis:8.8.4-alpine}
+VAULT_IMAGE=${VAULT_IMAGE:-docker.io/hashicorp/vault:1.21.4}
+VAULT_ADDR_IN_CLUSTER=${VAULT_ADDR_IN_CLUSTER:-http://vault.${VAULT_NS}.svc:8200}
+ROLE_PREFIX=${ROLE_PREFIX:-redis-ha-secure-$NS-$RELEASE}
 
 if [ -z "${SKIP_DEPLOY:-}" ]; then
-  info "namespaces + pre-created (ESO-style) password Secret for reporting/report-reader"
+  info "namespaces + a pre-provisioned (bring-your-own) password for reporting/report-reader in Vault"
   for n in "$NS" orders reporting monitoring intruder; do
     kubectl create namespace "$n" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
   done
-  if ! kubectl get secret -n reporting reporting-redis >/dev/null 2>&1; then
-    pw=$(head -c 48 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 32)
-    kubectl create secret generic -n reporting reporting-redis \
-      --from-literal=username=system.serviceaccount.reporting.report-reader \
-      --from-literal=password="$pw" >/dev/null
-    unset pw
+  if [ -z "$(vault_val clients/reporting/report-reader password)" ]; then
+    vault_patch clients/reporting/report-reader "password=$(head -c 48 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 32)"
   fi
-  if [ "$HAPROXY" = 1 ]; then
-    kubectl -n reporting patch secret reporting-redis --type merge \
-      -p "{\"stringData\":{\"redis-address\":\"${HAP_SVC}:6379\"}}" >/dev/null
-  fi
+  BYO_HASH=$(vault_val clients/reporting/report-reader password | sha256sum | cut -c1-64)
 
-  info "helm upgrade --install (phase $PHASE)"
+  info "helm upgrade --install"
   mapfile -t VALUES < <(helm_values)
   start=$(date +%s)
   if helm upgrade --install "$RELEASE" "$CHART" -n "$NS" "${VALUES[@]}" --wait --timeout 20m; then
-    ok "helm upgrade --install (phase $PHASE) in $(($(date +%s) - start))s (includes build + reload hooks)"
+    ok "helm upgrade --install in $(($(date +%s) - start))s (includes build + reload hooks)"
   else
     bad "helm upgrade --install failed"
     kubectl -n "$NS" logs "job/${FULL}-acl-build" --tail=40 2>/dev/null || true
@@ -89,52 +86,83 @@ mounts=$(kubectl -n "$NS" get sts "${FULL}-server" -o json | grep -c '"subPath"'
 kubectl -n "$NS" logs "$(pod 0)" -c acl-watch --tail=1 | grep -q "users=$(admin_redis 0 ACL LIST | tr -d '\r' | sed -n 's/^user acl-revision .*#\([0-9a-f]\{64\}\).*/\1/p')" \
   && ok "acl-watch: mounted revision == loaded revision" || bad "acl-watch revision mismatch"
 
-info "credential delivery"
-for s in orders/redis-acl-orders-api reporting/reporting-redis; do
-  n=${s%%/*} sec=${s##*/}
-  u=$(secret_val "$n" "$sec" username)
-  [ "$u" = "system.serviceaccount.${n}.$(case $n in orders) echo orders-api;; reporting) echo report-reader;; esac)" ] \
-    && ok "$n/$sec: username=$u" || bad "$n/$sec username '$u'"
+info "credential delivery (Vault only)"
+n_secrets=$(kubectl -n "$NS" get secrets -o name | grep -vc '^secret/sh.helm.release' || true)
+[ "$n_secrets" -eq 0 ] && ok "no Kubernetes Secret in $NS (except Helm's release record)" || bad "$n_secrets Kubernetes Secret(s) in $NS: $(kubectl -n "$NS" get secrets -o name | tr '\n' ' ')"
+kubectl -n "$NS" get sts "${FULL}-server" -o json | grep -qE '"secretKeyRef"|"secretRef"|"secretName"' \
+  && bad "the StatefulSet references a Kubernetes Secret" || ok "the StatefulSet references no Kubernetes Secret"
+for e in orders/orders-api reporting/report-reader; do
+  u=$(vault_val "clients/$e" username)
+  [ "$u" = "system.serviceaccount.${e%%/*}.${e##*/}" ] && ok "Vault clients/$e: username=$u" || bad "Vault clients/$e username '$u'"
 done
+if [ -n "${BYO_HASH:-}" ]; then
+  [ "$(vault_val clients/reporting/report-reader password | sha256sum | cut -c1-64)" = "$BYO_HASH" ] \
+    && ok "pre-provisioned password in Vault kept (not regenerated)" || bad "pre-provisioned password was changed"
+fi
 if [ "$HAPROXY" = 1 ]; then
-  [ "$(secret_val orders redis-acl-orders-api redis-address)" = "${HAP_SVC}:6379" ] && ok "orders credential Secret: redis-address=${HAP_SVC}:6379" || bad "redis-address missing/wrong"
-  [ -z "$(secret_val orders redis-acl-orders-api sentinel-addresses 2>/dev/null)" ] && ok "orders credential Secret: no sentinel-addresses in HAProxy mode" || bad "sentinel-addresses present in HAProxy mode"
+  [ "$(vault_val clients/orders/orders-api redis-address)" = "${HAP_SVC}:6379" ] && ok "Vault clients/orders/orders-api: redis-address=${HAP_SVC}:6379" || bad "redis-address missing/wrong"
+  [ -z "$(vault_val clients/orders/orders-api sentinel-addresses)" ] && ok "no sentinel-addresses in HAProxy mode" || bad "sentinel-addresses present in HAProxy mode"
 else
-  secret_val orders redis-acl-orders-api sentinel-addresses | grep -q "${FULL}-announce-0" && ok "orders credential Secret carries sentinel-addresses" || bad "sentinel-addresses missing"
+  vault_val clients/orders/orders-api sentinel-addresses | grep -q "${FULL}-announce-0" && ok "Vault clients/orders/orders-api carries sentinel-addresses" || bad "sentinel-addresses missing"
 fi
 
 info "client pods (real ServiceAccounts, Sentinel-aware flow)"
-mkclient() { # <ns> <sa> <secret>
-  kubectl -n "$1" create serviceaccount "$2" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+# mkclient <ns> <sa> [novault]: a client pod with the given ServiceAccount. The Vault Agent
+# Injector adds vault-agent-init (annotations + ConfigMap redis-client-vault), which logs in
+# with the pod's OWN token (role <prefix>-clients) and renders its credentials into /creds
+# (memory): the same thing a real workload does.
+mkclient() {
+  local ns=$1 sa=$2 path="$KV_MOUNT/data/$KV_BASE/clients/$1/$2" files="username password"
+  [ "$HAPROXY" = 1 ] && files="$files redis-address"
+  kubectl -n "$ns" create serviceaccount "$sa" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  kubectl -n "$ns" delete pod redis-client --ignore-not-found --wait=true >/dev/null
+  {
+    printf 'auto_auth {\n  method "kubernetes" {\n    mount_path = "auth/kubernetes"\n    config = {\n      role = "%s"\n      token_path = "/var/run/secrets/vault.hashicorp.com/serviceaccount/token"\n    }\n  }\n}\n' "$ROLE_PREFIX-clients"
+    echo 'exit_after_auth = true'
+    for f in $files; do
+      printf 'template {\n  destination = "/creds/%s"\n  error_on_missing_key = true\n  contents = "{{ with secret \\"%s\\" }}{{ index .Data.data \\"%s\\" }}{{ end }}"\n}\n' "$f" "$path" "$f"
+    done
+  } >"$OUT_AGENT"
+  kubectl -n "$ns" create configmap redis-client-vault --from-file=config-init.hcl="$OUT_AGENT" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  local ann=""
+  [ "${3:-}" != novault ] && ann=", $CLIENT_VAULT_ANNOTATIONS"
   cat <<EOF | kubectl apply -f - >/dev/null
 apiVersion: v1
 kind: Pod
-metadata: { name: redis-client, namespace: $1, labels: { app: redis-client }, annotations: { linkerd.io/inject: ${MESH_INJECT:-disabled} } }
+metadata: { name: redis-client, namespace: $ns, labels: { app: redis-client }, annotations: { linkerd.io/inject: ${MESH_INJECT:-disabled}, config.linkerd.io/proxy-enable-native-sidecar: "true"$ann } }
 spec:
-  serviceAccountName: $2
+  serviceAccountName: $sa
   automountServiceAccountToken: false
-  securityContext: { runAsNonRoot: true, runAsUser: 1000, seccompProfile: { type: RuntimeDefault } }
+  securityContext: { runAsNonRoot: true, runAsUser: 1000, fsGroup: 1000, seccompProfile: { type: RuntimeDefault } }
   containers:
     - name: client
       image: $CLIENT_IMAGE
       command: ["sh", "-c", "trap 'exit 0' TERM; sleep 86400 & wait"]
       resources: { limits: { cpu: 100m, memory: 32Mi } }
       securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
-      volumeMounts: [{ name: creds, mountPath: /creds, readOnly: true }]
-  volumes: [{ name: creds, secret: { secretName: $3 } }]
+  volumes:
+    - name: token
+      projected: { sources: [{ serviceAccountToken: { path: token, expirationSeconds: 3600 } }] }
 EOF
 }
-mkclient orders orders-api redis-acl-orders-api
-mkclient reporting report-reader reporting-redis
-kubectl -n intruder create secret generic redis-acl-orders-api --from-literal=username=x --from-literal=password=x --dry-run=client -o yaml | kubectl apply -f - >/dev/null
-mkclient intruder default redis-acl-orders-api
+OUT_AGENT=$(mktmpd)/agent.hcl
+mkclient orders orders-api
+mkclient reporting report-reader
+mkclient intruder default novault
 for n in orders reporting intruder; do kubectl -n "$n" wait --for=condition=Ready pod/redis-client --timeout=180s >/dev/null; done
-ok "client pods ready"
+ok "client pods ready (orders/reporting credentials rendered from Vault by their own ServiceAccount)"
+# The templated client policy: a catalog SA can read ONLY its own path.
+other=$(kubectl -n orders exec redis-client -- sh -c 'cat /creds/username') && [ "$other" = system.serviceaccount.orders.orders-api ] \
+  && ok "orders-api received its own credentials from Vault" || bad "orders-api credentials wrong"
+rd=$(kubectl -n orders run vault-probe --rm -i --restart=Never --quiet --image="$VAULT_IMAGE" \
+  --overrides='{"metadata":{"annotations":{"linkerd.io/inject":"disabled"}},"spec":{"serviceAccountName":"orders-api","automountServiceAccountToken":true}}' --env "VAULT_ADDR=$VAULT_ADDR_IN_CLUSTER" -- \
+  sh -c "export VAULT_TOKEN=\$(vault write -field=token auth/kubernetes/login role=$ROLE_PREFIX-clients jwt=\$(cat /var/run/secrets/kubernetes.io/serviceaccount/token)); vault kv get -field=username $KV_MOUNT/$KV_BASE/clients/reporting/report-reader 2>&1" 2>&1 || true)
+grep -qi 'permission denied' <<<"$rd" && ok "orders-api is denied reading reporting/report-reader's Vault path (templated policy)" || bad "cross-tenant Vault read not denied: $(head -c 200 <<<"$rd")"
 
 [ "$(client orders SET orders:smoke 1)" = OK ] && ok "orders-api: SET orders:smoke ($([ "$HAPROXY" = 1 ] && echo via HAProxy || echo via Sentinel discovery))" || bad "orders-api SET"
 [ "$(client orders GET orders:smoke)" = 1 ] && ok "orders-api: GET orders:smoke" || bad "orders-api GET"
 client orders SET payments:x 1 | grep -q NOPERM && ok "orders-api: SET payments:x -> NOPERM" || bad "orders-api wrote outside its prefix"
-[ "$(client reporting GET orders:smoke)" = 1 ] && ok "report-reader (ESO-style Secret): GET orders:smoke" || bad "report-reader GET"
+[ "$(client reporting GET orders:smoke)" = 1 ] && ok "report-reader (pre-provisioned password): GET orders:smoke" || bad "report-reader GET"
 client reporting SET orders:smoke 2 | grep -q NOPERM && ok "report-reader: SET orders:smoke -> NOPERM (read-only prefix)" || bad "report-reader could write"
 # reach <ns> <host> <port>: true if a TCP-level Redis conversation succeeds (any reply)
 reach() { kubectl -n "$1" exec redis-client -- sh -c "timeout 5 redis-cli -h $2 -p $3 PING 2>&1" | grep -qE 'PONG|NOAUTH|WRONGPASS|NOPERM'; }

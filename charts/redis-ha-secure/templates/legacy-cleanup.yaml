@@ -1,0 +1,207 @@
+{{- /* Not during step 1 of the upgrade from 1.x (values-vault-migration.yaml: pods still reference the 1.x Secret). */ -}}
+{{- if and .Values.vault.legacy.import .Values.vault.legacy.cleanup (not (index .Values "redis-ha").auth) }}
+{{- $full := include "redis-ha-secure.fullname" . -}}
+{{- $sub := index .Values "redis-ha" -}}
+{{- $lg := .Values.vault.legacy -}}
+{{- $name := printf "%s-legacy-cleanup" $full -}}
+{{- $hook := dict "helm.sh/hook" "post-install,post-upgrade" "helm.sh/hook-weight" "0" "helm.sh/hook-delete-policy" "before-hook-creation,hook-succeeded" -}}
+{{- $nsSecrets := list $lg.infraSecret $lg.aclSecret $lg.drStorageSecret -}}
+{{- $byNs := dict -}}
+{{- if $lg.deleteClientSecrets -}}
+{{- range .Values.aclUsers -}}
+{{- $names := get $byNs .namespace | default list -}}
+{{- $names = append $names (include "redis-ha-secure.credentialsSecret" .) -}}
+{{- if .passwordSecret -}}{{- $names = append $names .passwordSecret.name -}}{{- end -}}
+{{- $_ := set $byNs .namespace ($names | uniq) -}}
+{{- end -}}
+{{- end -}}
+{{- $clientSecrets := list -}}
+{{- range $ns, $names := $byNs -}}{{- range $names -}}{{- $clientSecrets = append $clientSecrets (printf "%s/%s" $ns .) -}}{{- end -}}{{- end -}}
+# =============================================================================
+# Upgrade from chart 1.x: deletes the old Kubernetes Secrets (their passwords were
+# imported into Vault by the build Job) once every Redis pod runs the Vault-based
+# template. No-op on fresh installs. Argo CD maps this hook to PostSync.
+# =============================================================================
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "redis-ha-secure.labels" . | nindent 4 }}
+  annotations: {{- toYaml (merge (dict "helm.sh/hook-weight" "-5") $hook) | nindent 4 }}
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "redis-ha-secure.labels" . | nindent 4 }}
+  annotations: {{- toYaml (merge (dict "helm.sh/hook-weight" "-5") $hook) | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: {{ toJson $nsSecrets }}
+    verbs: ["get", "delete"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    resourceNames:
+      {{- range $i := until (int $sub.replicas) }}
+      - {{ include "redis-ha-secure.redisFullname" $ }}-server-{{ $i }}
+      {{- end }}
+    verbs: ["get"]
+  {{- if $sub.haproxy.enabled }}
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    resourceNames: [{{ printf "%s-haproxy" (include "redis-ha-secure.redisFullname" .) | quote }}]
+    verbs: ["get"]
+  {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "redis-ha-secure.labels" . | nindent 4 }}
+  annotations: {{- toYaml (merge (dict "helm.sh/hook-weight" "-5") $hook) | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ .Release.Namespace }}
+{{- if and .Values.global.openshift.enabled .Values.global.openshift.scc.bind }}
+---
+# OpenShift: hook-scoped SCC binding (fixed Job UID), like the build hook's.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}-scc
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "redis-ha-secure.labels" . | nindent 4 }}
+  annotations: {{- toYaml (merge (dict "helm.sh/hook-weight" "-5") $hook) | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ .Values.global.openshift.scc.clusterRole }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}
+{{- $roleName := printf "%s-%s-legacy-cleanup" .Release.Namespace $full | trunc 63 | trimSuffix "-" }}
+{{- range $ns, $names := $byNs }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $roleName }}
+  namespace: {{ $ns }}
+  labels: {{- include "redis-ha-secure.labels" $ | nindent 4 }}
+  annotations: {{- toYaml (merge (dict "helm.sh/hook-weight" "-5") $hook) | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: {{ toJson $names }}
+    verbs: ["get", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $roleName }}
+  namespace: {{ $ns }}
+  labels: {{- include "redis-ha-secure.labels" $ | nindent 4 }}
+  annotations: {{- toYaml (merge (dict "helm.sh/hook-weight" "-5") $hook) | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $roleName }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ $.Release.Namespace }}
+{{- end }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "redis-ha-secure.labels" . | nindent 4 }}
+  annotations: {{- toYaml (merge (dict "helm.sh/hook-weight" "-5") $hook) | nindent 4 }}
+data:
+  legacy-cleanup.sh: |
+    {{- .Files.Get "files/legacy-cleanup.sh" | nindent 4 }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "redis-ha-secure.labels" . | nindent 4 }}
+    app.kubernetes.io/component: legacy-cleanup
+  annotations:
+    helm.sh/hook: post-install,post-upgrade
+    helm.sh/hook-weight: "0"
+    helm.sh/hook-delete-policy: before-hook-creation
+spec:
+  backoffLimit: 1
+  activeDeadlineSeconds: {{ .Values.jobs.activeDeadlineSeconds }}
+  ttlSecondsAfterFinished: {{ .Values.jobs.ttlSecondsAfterFinished }}
+  template:
+    metadata:
+      labels: {{- include "redis-ha-secure.labels" . | nindent 8 }}
+        app.kubernetes.io/component: legacy-cleanup
+      annotations:
+        # Talks only to the Kubernetes API.
+        linkerd.io/inject: disabled
+    spec:
+      serviceAccountName: {{ $name }}
+      automountServiceAccountToken: false
+      restartPolicy: Never
+      securityContext: {{- toYaml .Values.jobs.podSecurityContext | nindent 8 }}
+      {{- with .Values.jobs.nodeSelector }}
+      nodeSelector: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.jobs.tolerations }}
+      tolerations: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: legacy-cleanup
+          image: {{ include "redis-ha-secure.image" (dict "root" . "image" .Values.jobs.kubectlImage) | quote }}
+          imagePullPolicy: {{ .Values.jobs.kubectlImage.pullPolicy }}
+          command: ["/bin/bash", "/scripts/legacy-cleanup.sh"]
+          env:
+            - { name: NAMESPACE, value: {{ .Release.Namespace | quote }} }
+            - { name: FULLNAME, value: {{ include "redis-ha-secure.redisFullname" . | quote }} }
+            - { name: REPLICAS, value: {{ $sub.replicas | toString | quote }} }
+            - { name: HAPROXY_ENABLED, value: {{ $sub.haproxy.enabled | toString | quote }} }
+            - { name: TIMEOUT_SECONDS, value: {{ .Values.acl.reload.timeoutSeconds | toString | quote }} }
+            - { name: NS_SECRETS, value: {{ join " " $nsSecrets | quote }} }
+            - { name: CLIENT_SECRETS, value: {{ join " " $clientSecrets | quote }} }
+          resources: {{- toYaml .Values.jobs.resources | nindent 12 }}
+          securityContext: {{- toYaml .Values.jobs.containerSecurityContext | nindent 12 }}
+          volumeMounts:
+            - { name: scripts, mountPath: /scripts, readOnly: true }
+            - { name: tmp, mountPath: /tmp }
+            - { name: token, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true }
+      volumes:
+        - name: scripts
+          configMap:
+            name: {{ $name }}
+        - name: tmp
+          emptyDir: { sizeLimit: 64Mi }
+        - name: token
+          projected:
+            sources:
+              - serviceAccountToken: { path: token, expirationSeconds: 3600 }
+              - configMap:
+                  name: kube-root-ca.crt
+                  items: [{ key: ca.crt, path: ca.crt }]
+              - downwardAPI:
+                  items:
+                    - path: namespace
+                      fieldRef: { fieldPath: metadata.namespace }
+{{- end }}

@@ -6,7 +6,7 @@ source "$(dirname "$0")/lib.sh"
 set -f # ACL rules contain glob characters
 mapfile -t VALUES < <(helm_values)
 CATALOG=$(helm template "$RELEASE" "$CHART" -n "$NS" "${VALUES[@]}" --show-only templates/acl-build-hook.yaml \
-  | awk '/catalog.tsv: \|/{f=1; next} /infra-keys.txt:/{f=0} f' | sed 's/^    //' | grep -P '^app\t' || true)
+  | awk '/catalog.tsv: \|/{f=1; next} /legacy-catalog.tsv:|identities.txt:/{f=0} f' | sed 's/^ *//' | grep -P '^app\t' || true)
 [ -n "$CATALOG" ] || { bad "no catalog users rendered"; summary; exit 1; }
 
 # dry <node> <redis|sentinel> <allow|deny> <user> <cmd...>
@@ -21,7 +21,7 @@ dry() {
   fi
 }
 
-while IFS=$'\t' read -r _ user ns cred pwsec pwkey rules srules; do
+while IFS=$'\t' read -r _ user ns sa cred pwsec pwkey rules srules; do
   info "$user"
   scripting=true; grep -q -- '-@scripting' <<<"$rules" && scripting=false
   for i in $(seq 0 $((REPLICAS - 1))); do
@@ -76,19 +76,18 @@ while IFS=$'\t' read -r _ user ns cred pwsec pwkey rules srules; do
   done
 done <<<"$CATALOG"
 
-info "real AUTH of every catalog user on every node (credentials from their Secrets)"
-while IFS=$'\t' read -r _ user ns cred pwsec pwkey rules srules; do
-  if [ "$pwsec" = "-" ]; then s=$cred k=password; else s=$pwsec k=$pwkey; fi
-  pw=$(secret_val "$ns" "$s" "$k")
+info "real AUTH of every catalog user on every node (credentials from Vault clients/<ns>/<sa>)"
+while IFS=$'\t' read -r _ user ns sa cred pwsec pwkey rules srules; do
+  pw=$(vault_val "clients/$ns/$sa" password)
   for i in $(seq 0 $((REPLICAS - 1))); do
-    [ "$(cli_as "$(pod "$i")" redis "$user" "$pw" localhost 6379 PING | tr -d '\r')" = PONG ] \
+    [ "$(cli_as "$(pod "$i")" redis "$user" "$pw" localhost 6379 PING 2>&1 | tr -d '\r')" = PONG ] \
       && ok "$user authenticates on redis node $i" || bad "$user AUTH failed on redis node $i"
     if [ "$srules" != "-" ]; then
-      [ "$(cli_as "$(pod "$i")" sentinel "$user" "$pw" localhost 26379 PING | tr -d '\r')" = PONG ] \
+      [ "$(cli_as "$(pod "$i")" sentinel "$user" "$pw" localhost 26379 PING 2>&1 | tr -d '\r')" = PONG ] \
         && ok "$user authenticates on sentinel $i" || bad "$user AUTH failed on sentinel $i"
     fi
   done
-  cli_as "$(pod 0)" redis "$user" "wrong-$pw" localhost 6379 PING | grep -q -E 'WRONGPASS|NOAUTH' \
+  cli_as "$(pod 0)" redis "$user" "wrong-$pw" localhost 6379 PING 2>&1 | grep -q -E 'WRONGPASS|NOAUTH' \
     && ok "$user with a wrong password is rejected" || bad "$user wrong password accepted?!"
   unset pw
 done <<<"$CATALOG"

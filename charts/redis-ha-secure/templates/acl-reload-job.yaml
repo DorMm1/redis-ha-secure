@@ -1,14 +1,13 @@
 {{- if .Values.acl.reload.enabled }}
 {{- $full := include "redis-ha-secure.fullname" . }}
 # ---------------------------------------------------------------------------
-# ACL reload. Waits for kubelet to propagate the ACL Secret, then ACL LOAD on
-# every node (no restarts). Manual equivalent: README "Manual ACL reload".
+# ACL reload. Waits for the injected Vault Agents to render the new ACL revision in every Redis pod,
+# then ACL LOAD on every node (no restarts). Manual equivalent: README "Manual ACL reload".
 #
 # Hook placement (ordering matters):
 #   install : post-install. Pods start with the file, and the Job verifies it.
 #   upgrade : PRE-upgrade, right after the build hook and BEFORE any workload changes.
-#             New identities (e.g. haproxy-user when HAProxy is enabled,
-#             migration-user) must be live before `helm --wait` waits for the pods
+#             New identities (e.g. backup-user) must be live before `helm --wait` waits for the pods
 #             that authenticate with them (otherwise: deadlock). Runs against the
 #             currently running pods.
 #   rollback: pre-rollback (the build hook re-renders the target revision's ACLs).
@@ -51,7 +50,7 @@ spec:
   ttlSecondsAfterFinished: {{ .Values.jobs.ttlSecondsAfterFinished }}
   template:
     metadata:
-      {{- include "redis-ha-secure.opsPodMeta" (dict "root" . "component" "acl-reload") | nindent 6 }}
+      {{- include "redis-ha-secure.opsPodMeta" (dict "root" . "component" "acl-reload" "agentConfig" (printf "%s-vault-agent-hook" $full)) | nindent 6 }}
     spec:
       {{- include "redis-ha-secure.opsPodSpec" (dict "root" . "mode" "wait" "script" "acl-reload.sh" "scripts" (printf "%s-acl-hook-scripts" $full)) | nindent 6 }}
 {{- end }}

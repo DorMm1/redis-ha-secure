@@ -86,6 +86,14 @@ spec:
         - { port: 8086, protocol: TCP }
         - { port: 8090, protocol: TCP }
     {{- end }}
+    # Vault Agent (credentials, ACL files)
+    - {{- with .Values.networkPolicy.egress.vault }}
+      to: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      ports:
+        {{- range .Values.networkPolicy.egress.vaultPorts }}
+        - { port: {{ . }}, protocol: TCP }
+        {{- end }}
     {{- if .Values.dr.restore.enabled }}
     # DR bootstrap restore: the dr-restore-fetch init container downloads the backup.
     - {{- with .Values.dr.storage.egressTo }}
@@ -123,7 +131,7 @@ spec:
             matchLabels:
               kubernetes.io/metadata.name: {{ . }}
         {{- end }}
-        # this release's Jobs and the migration pod
+        # this release's Jobs
         - podSelector:
             matchLabels: {{- include "redis-ha-secure.jobClientLabels" . | nindent 14 }}
       ports:

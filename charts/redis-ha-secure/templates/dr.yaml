@@ -1,7 +1,7 @@
 {{- $full := include "redis-ha-secure.fullname" . -}}
 {{- $sub := index .Values "redis-ha" -}}
 {{- $dr := .Values.dr -}}
-{{- $rimg := printf "%s:%s" $dr.storage.image.repository $dr.storage.image.tag -}}
+{{- $rimg := include "redis-ha-secure.image" (dict "root" . "image" $dr.storage.image) -}}
 {{- if $dr.backup.enabled }}
 # =============================================================================
 # Disaster recovery: off-cluster RDB backups.
@@ -9,7 +9,9 @@
 #            connected replica, redis-check-rdb, SHA256SUMS + metadata
 #   upload   (rclone image):     copy to <dr.storage.remote>/<backup-id>/, verify,
 #            update LATEST, retention (never below keepLast)
-# Storage credentials only come from the pre-created rclone env Secret.
+# Credentials come from Vault only (role <prefix>-backup): backup-user's password and the
+# rclone RCLONE_CONFIG_* keys (<kv.path>/dr-storage), rendered by the injected
+# vault-agent-init (pre-populate only) into /vault/secrets (memory).
 # =============================================================================
 apiVersion: v1
 kind: ServiceAccount
@@ -66,6 +68,7 @@ spec:
             {{- with $dr.backup.podAnnotations }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
+            {{- include "redis-ha-secure.vaultJobAnnotations" (dict "root" . "configMap" (printf "%s-vault-agent-backup" $full)) | nindent 12 }}
         spec:
           serviceAccountName: {{ include "redis-ha-secure.drBackupServiceAccount" . }}
           automountServiceAccountToken: false
@@ -89,11 +92,7 @@ spec:
                 - { name: REDIS_PORT, value: {{ $sub.redis.port | toString | quote }} }
                 - { name: SOURCE, value: {{ $dr.backup.source | quote }} }
                 - { name: SNAPSHOT_TIMEOUT_SECONDS, value: {{ $dr.backup.snapshotTimeoutSeconds | toString | quote }} }
-                - name: BACKUP_PASSWORD
-                  valueFrom:
-                    secretKeyRef:
-                      name: {{ .Values.infraCredentials.secretName }}
-                      key: {{ .Values.infraCredentials.keys.backup }}
+                - { name: BACKUP_PASSWORD_FILE, value: /vault/secrets/backup-password }
               resources: {{- toYaml $dr.backup.resources.snapshot | nindent 16 }}
               securityContext: {{- toYaml .Values.jobs.containerSecurityContext | nindent 16 }}
               volumeMounts:
@@ -112,9 +111,7 @@ spec:
                 - { name: RCLONE_CONFIG, value: /tmp/no-rclone.conf }
                 - { name: RCLONE_CACHE_DIR, value: /tmp/rclone-cache }
                 - { name: HOME, value: /tmp }
-              envFrom:
-                - secretRef:
-                    name: {{ $dr.storage.existingSecret }}
+                - { name: RCLONE_ENV_FILE, value: /vault/secrets/rclone.env }
               resources: {{- toYaml $dr.backup.resources.upload | nindent 16 }}
               securityContext: {{- toYaml .Values.jobs.containerSecurityContext | nindent 16 }}
               volumeMounts:
@@ -130,6 +127,8 @@ spec:
               emptyDir: { sizeLimit: {{ $dr.backup.spoolSizeLimit }} }
             - name: tmp
               emptyDir: { sizeLimit: 64Mi }
+            # Vault Kubernetes auth of the injected agent (role <prefix>-backup).
+            {{- include "redis-ha-secure.vaultTokenVolume" . | nindent 12 }}
 {{- end }}
 {{- if $dr.restore.enabled }}
 ---
@@ -150,6 +149,8 @@ data:
   DR_REMOTE: {{ $dr.storage.remote | quote }}
   DR_BACKUP_ID: {{ $dr.restore.backupId | quote }}
   RCLONE_CONFIG: /data/.dr-restore-no-rclone.conf
+  # Storage credentials: rendered from Vault (<kv.path>/dr-storage) by the injected vault-agent-init.
+  RCLONE_ENV_FILE: /vault/secrets/rclone.env
   RCLONE_CACHE_DIR: /data/.dr-restore/.cache
   HOME: /data/.dr-restore
   DR_RESTORE_FETCH_SH: |

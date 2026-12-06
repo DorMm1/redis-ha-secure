@@ -3,7 +3,6 @@
 dr:
   storage:
     remote: "s3:redis-dr/redis"
-    existingSecret: redis-ha-dr-storage
     egressPorts: [8080]
   backup:
     enabled: true

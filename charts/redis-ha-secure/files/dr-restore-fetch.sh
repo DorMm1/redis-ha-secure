@@ -17,6 +17,13 @@ if [ -e "/data/$dbfile" ] || [ -e "/data/$aofdir" ]; then
   exit 0
 fi
 
+# Storage credentials: shell-quoted RCLONE_* exports rendered from Vault (dr-storage).
+[ -s "${RCLONE_ENV_FILE:?}" ] || die "no storage credentials at $RCLONE_ENV_FILE (Vault dr-storage)"
+set -a
+# shellcheck disable=SC1090
+. "$RCLONE_ENV_FILE"
+set +a
+
 stage=/data/.dr-restore
 rm -rf "$stage"
 mkdir -p "$stage"

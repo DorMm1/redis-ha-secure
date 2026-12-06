@@ -1,8 +1,9 @@
-# Example catalog used by the tests (and a template for real environments).
-# Namespaces must exist before install (the build Job writes credential Secrets there).
+# Example environment file used by the tests (and a template for real environments).
+vault:
+  address: https://vault.example.internal:8200
 aclUsers:
   # Read/write on its own prefix + publish/subscribe on its event channels.
-  # Password generated once by the build Job into orders/redis-acl-orders-api.
+  # Password generated once by the build Job into Vault clients/orders/orders-api.
   - namespace: orders
     serviceAccount: orders-api
     redis:
@@ -10,7 +11,7 @@ aclUsers:
         access: [read, write]
       - channel: "orders.events.*"
         access: [publish, subscribe]
-  # Pre-created password Secret (what External Secrets Operator would deliver).
+  # passwordSecret: only read ONCE, as a 1.x import source (legacy.importExisting).
   # Read-only on orders:, write-only on reports:, subscribe-only, Lua allowed.
   - namespace: reporting
     serviceAccount: report-reader

@@ -1,6 +1,6 @@
 {{- $full := include "redis-ha-secure.fullname" . -}}
 {{- $sub := index .Values "redis-ha" -}}
-{{- if or .Values.acl.reload.enabled .Values.acl.driftCheck.enabled }}
+{{- if or .Values.acl.reload.enabled .Values.acl.driftCheck.enabled .Values.acl.sync.enabled }}
 # Identity of the reload Job / drift CronJob: Redis access (as acl-admin) + read-only
 # `kubectl logs` of the acl-watch sidecars. No Secret access through the API.
 apiVersion: v1
@@ -56,4 +56,8 @@ data:
     {{- .Files.Get "files/acl-drift.sh" | nindent 4 }}
   wait-for-mount.sh: |
     {{- .Files.Get "files/wait-for-mount.sh" | nindent 4 }}
+  {{- if .Values.acl.sync.enabled }}
+  # acl-sync CronJob: the build step's inputs (no secrets).
+  {{- include "redis-ha-secure.buildCatalogData" . | nindent 2 }}
+  {{- end }}
 {{- end }}

@@ -1,0 +1,62 @@
+{{- $full := include "redis-ha-secure.fullname" . -}}
+{{- $v := .Values.vault -}}
+# =============================================================================
+# Vault Agent configs for the Vault Agent Injector (vault.hashicorp.com/agent-configmap).
+# The injector mounts the ConfigMap at /vault/configs and runs config-init.hcl in the
+# vault-agent-init container and config.hcl in the vault-agent sidecar. No credential is
+# stored here: only Vault paths, role names and consul-template snippets. The agents log
+# in with the pod's projected ServiceAccount token and render into /vault/secrets (memory).
+# =============================================================================
+# Redis pods. Fixed name: the subchart does not template podAnnotations (validated against
+# redis-ha.redis.podAnnotations[vault.hashicorp.com/agent-configmap]).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $v.agent.configMapName }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "redis-ha-secure.labels" . | nindent 4 }}
+    app.kubernetes.io/component: vault-agent
+data:
+  {{- include "redis-ha-secure.vaultAgentConfigData" (dict "root" . "role" "redis" "templates" (include "redis-ha-secure.redisPodTemplates" . | fromJsonArray)) | nindent 2 }}
+---
+# drift CronJob + acl-apply (init-only agents, role <prefix>-ops).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $full }}-vault-agent-ops
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "redis-ha-secure.labels" . | nindent 4 }}
+    app.kubernetes.io/component: vault-agent
+data:
+  {{- include "redis-ha-secure.vaultAgentConfigData" (dict "root" . "role" "ops" "templates" (include "redis-ha-secure.opsTemplates" . | fromJsonArray)) | nindent 2 }}
+{{- if .Values.acl.reload.enabled }}
+---
+# Hook-managed copy for the reload Job: at pre-upgrade time the ConfigMap above still holds
+# the PREVIOUS release's configuration (or does not exist yet).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $full }}-vault-agent-hook
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "redis-ha-secure.labels" . | nindent 4 }}
+    app.kubernetes.io/component: vault-agent
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade,pre-rollback
+    helm.sh/hook-weight: "-30"
+    helm.sh/hook-delete-policy: before-hook-creation
+data:
+  {{- include "redis-ha-secure.vaultAgentConfigData" (dict "root" . "role" "ops" "templates" (include "redis-ha-secure.opsTemplates" . | fromJsonArray)) | nindent 2 }}
+{{- end }}
+{{- if .Values.dr.backup.enabled }}
+---
+# DR backup Job (init-only agent, role <prefix>-backup).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $full }}-vault-agent-backup
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "redis-ha-secure.labels" . | nindent 4 }}
+    app.kubernetes.io/component: vault-agent
+data:
+  {{- include "redis-ha-secure.vaultAgentConfigData" (dict "root" . "role" "backup" "templates" (include "redis-ha-secure.backupTemplates" . | fromJsonArray)) | nindent 2 }}
+{{- end }}

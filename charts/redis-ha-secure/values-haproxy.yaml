@@ -1,10 +1,9 @@
 # HAProxy mode: clients connect ONLY to the HAProxy Service (no Sentinel awareness
-# needed). Combine with a phase file:
+# needed):
 #
 #   helm upgrade --install redis-secure charts/redis-ha-secure -n redis-secure \
 #     -f charts/redis-ha-secure/values.yaml \
 #     -f charts/redis-ha-secure/values-haproxy.yaml \
-#     -f charts/redis-ha-secure/values-phase1.yaml \
 #     -f env/prod/catalog.yaml
 #
 # Every hardening detail lives in values.yaml (redis-ha.haproxy.customConfig and

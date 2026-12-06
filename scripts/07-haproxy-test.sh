@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # 7. HAProxy front door (HAPROXY=1):
 #   a) every HAProxy pod: exactly one master UP, the agreed master seen by all Sentinels,
-#      health checks authenticated as haproxy-user (never `default`)
+#      health checks run unauthenticated as the probe-only `default` (HAProxy holds no
+#      credential) and are never denied
 #   b) persistent-connection failover: a client holding ONE connection while writing
 #      every 100ms. On SENTINEL FAILOVER HAProxy must close it (on-marked-down
 #      shutdown-sessions). The client reconnects to the new master. READONLY errors are
@@ -25,7 +26,7 @@ metric() { # <pod> <metric> <proxy> -> sum of values
 restarts() { kubectl -n "$NS" get pods -l "app in (redis-ha,redis-ha-haproxy),release=$RELEASE" \
   -o jsonpath='{range .items[*]}{.metadata.name}={.metadata.uid}:{range .status.containerStatuses[*]}{.restartCount},{end}{"\n"}{end}' | sort; }
 
-# The quorum test revokes haproxy-user rights on Sentinels at runtime. Always put the
+# The quorum test revokes the health-check rights of `default` on Sentinels at runtime. Always put the
 # file's ACLs back (also at start, in case an earlier run was interrupted).
 restore_sentinel_acls() { local i; for i in $(seq 0 $((REPLICAS - 1))); do admin_sentinel "$i" ACL LOAD >/dev/null 2>&1 || true; done; }
 trap restore_sentinel_acls EXIT
@@ -53,8 +54,9 @@ recent_denials() { # <redis|sentinel> <i> <user>: entries younger than 120s for 
     END {print n + 0}'
 }
 d=0
-for i in $(seq 0 $((REPLICAS - 1))); do d=$((d + $(recent_denials redis "$i" haproxy-user) + $(recent_denials sentinel "$i" haproxy-user))); done
-[ "$d" -eq 0 ] && ok "no recent ACL LOG denials for haproxy-user on any Redis node or Sentinel" || bad "$d recent ACL LOG denials for haproxy-user"
+for i in $(seq 0 $((REPLICAS - 1))); do d=$((d + $(recent_denials redis "$i" default) + $(recent_denials sentinel "$i" default))); done
+[ "$d" -eq 0 ] && ok "no recent ACL LOG denials for the health checks (default) on any Redis node or Sentinel" || bad "$d recent ACL LOG denials for default"
+kubectl -n "$NS" get deploy "${FULL}-haproxy" -o json | grep -qE '"secretKeyRef"|"secretRef"' && bad "HAProxy references a Kubernetes Secret" || ok "HAProxy references no Kubernetes Secret (no credential at all)"
 before_restarts=$(restarts)
 
 info "b) persistent-connection failover"
@@ -62,11 +64,12 @@ kubectl -n orders delete pod hap-writer --ignore-not-found --wait=true >/dev/nul
 cat <<EOF | kubectl apply -f - >/dev/null
 apiVersion: v1
 kind: Pod
-metadata: { name: hap-writer, namespace: orders, annotations: { linkerd.io/inject: ${MESH_INJECT:-disabled} } }
+metadata: { name: hap-writer, namespace: orders, annotations: { linkerd.io/inject: ${MESH_INJECT:-disabled}, config.linkerd.io/proxy-enable-native-sidecar: "true", $CLIENT_VAULT_ANNOTATIONS } }
 spec:
   serviceAccountName: orders-api
   automountServiceAccountToken: false
-  securityContext: { runAsNonRoot: true, runAsUser: 1000, seccompProfile: { type: RuntimeDefault } }
+  securityContext: { runAsNonRoot: true, runAsUser: 1000, fsGroup: 1000, seccompProfile: { type: RuntimeDefault } }
+  # credentials from Vault with the pod's own ServiceAccount (injector; ConfigMap from 02-deploy-verify.sh)
   containers:
     - name: writer
       image: $CLIENT_IMAGE
@@ -83,8 +86,9 @@ spec:
           done
       resources: { limits: { cpu: 200m, memory: 32Mi } }
       securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
-      volumeMounts: [{ name: creds, mountPath: /creds, readOnly: true }]
-  volumes: [{ name: creds, secret: { secretName: redis-acl-orders-api } }]
+  volumes:
+    - name: token
+      projected: { sources: [{ serviceAccountToken: { path: token, expirationSeconds: 3600 } }] }
 EOF
 kubectl -n orders wait --for=condition=Ready pod/hap-writer --timeout=180s >/dev/null && ok "writer pod running (one persistent connection, INCR every 100ms)"
 sleep 5
@@ -120,7 +124,7 @@ info "acknowledged writes lost in the failover: $lost (~$((lost * 100))ms of wri
 m=$(master_index)
 
 info "c) quorum routing (2 of 3 Sentinels stop answering HAProxy)"
-for i in 1 2; do admin_sentinel $(( (m + i) % REPLICAS )) ACL SETUSER haproxy-user -sentinel\|get-master-addr-by-name >/dev/null; done
+for i in 1 2; do admin_sentinel $(( (m + i) % REPLICAS )) ACL SETUSER default -sentinel\|get-master-addr-by-name >/dev/null; done
 no_quorum() { local p; for p in $pods; do [ "$(metric "$p" haproxy_backend_active_servers "check_if_redis_is_master_$m")" -lt 2 ] || return 1; done; }
 pods=$(hap_pods)
 wait_for 30 "HAProxy sees < 2 Sentinels agreeing" no_quorum
@@ -131,15 +135,15 @@ sleep 3
 [ "$(wlog | grep -c '^CONNECT')" -eq "$before_conn" ] && tail -n1 <<<"$(wlog)" | grep -qE '^[0-9]+ [0-9]+$' && ok "existing connection keeps working (no forced disconnect on quorum loss)" || bad "existing connection disturbed"
 for i in 0 1 2; do admin_sentinel "$i" ACL LOAD >/dev/null; done
 quorum_back() { local p; for p in $pods; do [ "$(metric "$p" haproxy_backend_active_servers "check_if_redis_is_master_$m")" -eq 3 ] || return 1; done; }
-wait_for 30 "quorum restored by ACL LOAD from the mounted file" quorum_back
+wait_for 30 "quorum restored by ACL LOAD from the Vault-rendered file" quorum_back
 [ "$(client orders PING 2>/dev/null | tr -d '\r' || true)" = PONG ] && ok "new connections accepted again" || bad "connections still refused"
 
-info "d) readiness gating of a broken HAProxy rollout (typo in the health-check user -> WRONGPASS)"
+info "d) readiness gating of a broken HAProxy rollout (typo in the master health check -> no master ever UP)"
 kubectl -n orders delete pod hap-writer --ignore-not-found --wait=false >/dev/null
 BAD="$(mktmpd)/bad-haproxy.cfg"
 PY=$(command -v python3 || command -v python)
-"$PY" -c 'import sys, yaml; v = yaml.safe_load(open(sys.argv[1], encoding="utf-8")); open(sys.argv[2], "w", newline="\n").write(v["redis-ha"]["haproxy"]["customConfig"].replace("AUTH {{ $user }}", "AUTH {{ $user }}-typo"))' "$CHART/values.yaml" "$BAD"
-grep -q 'AUTH {{ $user }}-typo' "$BAD" && ok "prepared a broken HAProxy config" || bad "could not prepare broken config"
+"$PY" -c 'import sys, yaml; v = yaml.safe_load(open(sys.argv[1], encoding="utf-8")); open(sys.argv[2], "w", newline="\n").write(v["redis-ha"]["haproxy"]["customConfig"].replace("expect string role:master", "expect string role:master-typo"))' "$CHART/values.yaml" "$BAD"
+grep -q 'role:master-typo' "$BAD" && ok "prepared a broken HAProxy config" || bad "could not prepare broken config"
 s=$(date +%s)
 if helm upgrade "$RELEASE" "$CHART" -n "$NS" "${VALUES[@]}" --set-file "redis-ha.haproxy.customConfig=$BAD" --wait --timeout 100s >/dev/null 2>&1; then
   bad "broken HAProxy config became Ready (rollout was not gated)"

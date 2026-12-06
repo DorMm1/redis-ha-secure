@@ -1,26 +1,33 @@
 #!/bin/sh
 # =============================================================================
-# acl-reload.sh - post-install / post-upgrade hook (image: redis alpine)
+# acl-reload.sh - post-install / pre-upgrade hook (image: redis alpine)
 #
-# Precondition (init container wait-for-mount.sh): kubelet has already propagated the
-# new ACL Secret into EVERY Redis pod, so ACL LOAD can only ever load the new file.
+# Preconditions (init containers): vault-agent-init rendered the current revision from
+# Vault into /acl + /infra, and wait-for-mount.sh proved that Vault Agent has rendered the
+# same revision in EVERY Redis pod, so ACL LOAD can only ever load the new file.
 #
 #  1. Preflight: load the new files into throw-away local redis-server / redis-sentinel
 #     (syntax), ACL DRYRUN the infra identities, compute the expected ACL LIST.
-#  2. Stage the identities the target phase authenticates with (ACL SETUSER), switch
-#     runtime auth (CONFIG SET masteruser/masterauth, SENTINEL SET auth-user/auth-pass,
-#     SENTINEL CONFIG SET sentinel-user/sentinel-pass) and prove via CLIENT LIST that
-#     replication + Sentinel links use them. Nothing is demoted before that is proven.
-#  3. ACL LOAD on every Redis node and Sentinel through the headless service.
+#  2. Stage the dedicated identities (ACL SETUSER), switch runtime auth (CONFIG SET
+#     masteruser/masterauth, SENTINEL SET auth-user/auth-pass, SENTINEL CONFIG SET
+#     sentinel-user/sentinel-pass) and prove via CLIENT LIST that replication + Sentinel
+#     links use them. `default` loses its rights only after that is proven.
+#  3. ACL LOAD on every Redis node and Sentinel through the headless service. Pods still
+#     on the chart 1.x template (upgrade window, /shared/legacy-pods) get every line of the
+#     file through ACL SETUSER instead; their restart then loads the Vault-rendered file.
 #  4. Verify ACL LIST is identical on every node AND equal to the expected file.
-#  5. CONFIG REWRITE (persist runtime auth), CKQUORUM, replication health.
+#  5. CKQUORUM, replication health. No CONFIG REWRITE: runtime auth is re-read from the
+#     Vault-rendered include files at every start, and masterauth never lands on the PVC.
 # No pod is restarted, so no failover is caused.
 # =============================================================================
 set -eu
 LOG_TAG=acl-reload
 . /scripts/acl-lib.sh
-: "${PHASE:?}" "${DEMOTE_DEFAULT:?}" "${TIMEOUT_SECONDS:=600}"
-: "${KEY_DEFAULT:?}" "${KEY_REPLICA:?}" "${KEY_SENTINEL_USER:?}" "${KEY_SENTINEL_PEER:?}"
+: "${TIMEOUT_SECONDS:=600}"
+KEY_REPLICA=${KEY_REPLICA:-replica-password}
+KEY_SENTINEL_USER=${KEY_SENTINEL_USER:-sentinel-user-password}
+KEY_SENTINEL_PEER=${KEY_SENTINEL_PEER:-sentinel-peer-password}
+is_legacy() { grep -qx "$1" /shared/legacy-pods 2>/dev/null; }
 DEADLINE=$(($(date +%s) + TIMEOUT_SECONDS))
 
 retry() { # <description> <cmd...>
@@ -34,8 +41,9 @@ retry() { # <description> <cmd...>
 
 EXP_R=$(rev_of "$ACL_DIR/users.acl")
 EXP_S=$(rev_of "$ACL_DIR/sentinel-users.acl")
-[ -n "$EXP_R" ] && [ -n "$EXP_S" ] || die "mounted ACL Secret has no revision marker"
-log "target revision redis=$(echo "$EXP_R" | cut -c1-12) sentinel=$(echo "$EXP_S" | cut -c1-12) phase=${PHASE} demoteDefault=${DEMOTE_DEFAULT}"
+[ -n "$EXP_R" ] && [ -n "$EXP_S" ] || die "ACL files rendered from Vault have no revision marker"
+log "target revision redis=$(echo "$EXP_R" | cut -c1-12) sentinel=$(echo "$EXP_S" | cut -c1-12)"
+if [ -s /shared/legacy-pods ]; then log "pods on the chart 1.x template (runtime apply): $(tr '\n' ' ' </shared/legacy-pods)"; fi
 
 # ---------------------------------------------------------------- 1. preflight
 trap local_stop EXIT
@@ -56,20 +64,14 @@ done
 log "all ${REPLICAS} redis nodes and sentinels reachable through the headless service"
 
 # --------------------------------------------- 2. target runtime authentication
-if [ "$PHASE" = "2" ]; then
-  WANT_MU=replica-user; WANT_MA=$(cat "$INFRA_DIR/$KEY_REPLICA")
-  WANT_SU=sentinel-user; WANT_SP=$(cat "$INFRA_DIR/$KEY_SENTINEL_USER")
-  WANT_PU=sentinel-peer; WANT_PP=$(cat "$INFRA_DIR/$KEY_SENTINEL_PEER")
-  STAGE_REDIS="replica-user sentinel-user"; STAGE_SENTINEL="sentinel-peer"
-else
-  WANT_MU=""; WANT_MA=$(cat "$INFRA_DIR/$KEY_DEFAULT")
-  WANT_SU=""; WANT_SP=$WANT_MA
-  WANT_PU=""; WANT_PP=""
-  STAGE_REDIS="default"; STAGE_SENTINEL="default"
-fi
-EXPECT_REPL=${WANT_MU:-default}
-EXPECT_SENT=${WANT_SU:-default}
-EXPECT_PEER=${WANT_PU:-default}
+WANT_MU=replica-user; WANT_MA=$(cat "$INFRA_DIR/$KEY_REPLICA")
+WANT_SU=sentinel-user; WANT_SP=$(cat "$INFRA_DIR/$KEY_SENTINEL_USER")
+WANT_PU=sentinel-peer; WANT_PP=$(cat "$INFRA_DIR/$KEY_SENTINEL_PEER")
+STAGE_REDIS="replica-user sentinel-user"; STAGE_SENTINEL="sentinel-peer"
+[ -n "$WANT_MA" ] && [ -n "$WANT_SP" ] && [ -n "$WANT_PP" ] || die "runtime-auth passwords missing in /infra (Vault infra/*)"
+EXPECT_REPL=$WANT_MU
+EXPECT_SENT=$WANT_SU
+EXPECT_PEER=$WANT_PU
 
 stage() { # <aclfile> <port> <users>
   for i in $(node_ids); do
@@ -137,8 +139,34 @@ load_and_check() { # <host> <port> <rev>
   rcli "$1" "$2" ACL LOAD >/dev/null || return 1
   rcli "$1" "$2" ACL LIST | grep -q "^user acl-revision .*#$3"
 }
+# apply_file <host> <port> <aclfile> [skip-user]: every line through ACL SETUSER (legacy
+# pods only; their mounted file is the old Secret, which ACL LOAD must never re-load).
+apply_file() {
+  while IFS= read -r line; do
+    case "$line" in "user "*) ;; *) continue ;; esac
+    rest=${line#user }; u=${rest%% *}; rules=${rest#"$u" }
+    [ "$u" != "${4:-}" ] || continue
+    set -f
+    # shellcheck disable=SC2086
+    rcli "$1" "$2" ACL SETUSER "$u" $rules >/dev/null || { set +f; return 1; }
+    set +f
+  done <"$3"
+}
 for i in $(node_ids); do
   h=$(node_host "$i")
+  if is_legacy "$i"; then
+    # The 1.x config runs `protected-mode yes`: a password-less `default` would make Redis
+    # refuse EVERY non-loopback connection. Switch it off first (the new template sets it).
+    if [ "${DEFAULT_NOPASS:-true}" = true ]; then
+      rcli "$h" "$REDIS_PORT" CONFIG SET protected-mode no >/dev/null || die "CONFIG SET protected-mode no failed on legacy redis node $i"
+    fi
+    apply_file "$h" "$REDIS_PORT" "$ACL_DIR/users.acl" || die "ACL SETUSER (runtime apply) failed on legacy redis node $i"
+    # Sentinel cannot change protected-mode at runtime, so its `default` keeps the 1.x
+    # password (the 1.x scripts of that pod use it) until the pod restarts on the new template.
+    apply_file "$h" "$SENTINEL_PORT" "$ACL_DIR/sentinel-users.acl" default || die "ACL SETUSER (runtime apply) failed on legacy sentinel $i"
+    log "node $i: chart 1.x template, ACLs applied at runtime (ACL SETUSER per line; Sentinel default kept until restart)"
+    continue
+  fi
   retry "ACL LOAD redis node $i" load_and_check "$h" "$REDIS_PORT" "$EXP_R"
   retry "ACL LOAD sentinel $i" load_and_check "$h" "$SENTINEL_PORT" "$EXP_S"
   log "node $i: ACL LOAD ok (redis + sentinel)"
@@ -147,19 +175,21 @@ done
 # ------------------------------------------------------------------ 4. verify
 for i in $(node_ids); do
   h=$(node_host "$i")
+  # Legacy pods may keep users that left the catalog until their restart (ACL SETUSER
+  # cannot delete what it does not know); the exact-file check runs once they restart.
+  is_legacy "$i" && continue
   d=$(acl_digest "$h" "$REDIS_PORT") || die "ACL LIST redis node $i"
   [ "$d" = "$EXPECTED_REDIS_DIGEST" ] || die "redis node $i ACL LIST differs from the expected file"
   d=$(acl_digest "$h" "$SENTINEL_PORT") || die "ACL LIST sentinel $i"
   [ "$d" = "$EXPECTED_SENTINEL_DIGEST" ] || die "sentinel $i ACL LIST differs from the expected file"
 done
-log "verified: ACL LIST identical on all ${REPLICAS} redis nodes and all ${REPLICAS} sentinels (= expected file)"
+log "verified: ACL LIST of every Vault-template node equals the expected file"
 
 # ------------------------------------------------------------- 5. persist + health
 ckquorum_ok() { rcli "$1" "$SENTINEL_PORT" SENTINEL CKQUORUM "$MASTER_GROUP" | grep -q '^OK'; }
 masters=0
 for i in $(node_ids); do
   h=$(node_host "$i")
-  rcli "$h" "$REDIS_PORT" CONFIG REWRITE >/dev/null || die "CONFIG REWRITE node $i"
   case "$(rcli "$h" "$REDIS_PORT" ROLE | head -n1)" in
   master) masters=$((masters + 1)) ;;
   slave) retry "replica node $i link up" link_up "$h" ;;
@@ -168,4 +198,4 @@ for i in $(node_ids); do
 done
 [ "$masters" -eq 1 ] || die "expected exactly one master, found ${masters}"
 retry "infra links still healthy after ACL LOAD" infra_links_ok
-log "done: phase ${PHASE} applied without restarts. 1 master, $((REPLICAS - 1)) replicas linked, quorum OK on all sentinels."
+log "done: revision applied without restarts. 1 master, $((REPLICAS - 1)) replicas linked, quorum OK on all sentinels."

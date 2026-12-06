@@ -81,10 +81,10 @@
   <section>
     <h2>Actions</h2>
     <div class="row">
-      <button onclick="act('/api/failover')">Sentinel failover</button>
-      <button onclick="act('/api/kill-master')">Kill master pod</button>
-      <button onclick="act('/api/backup')">Backup now</button>
-      <button class="danger" onclick="if(confirm('Delete every orders:* key as orders-api? (logical disaster)')) act('/api/rogue-delete')">Disaster: rogue deploy deletes all orders</button>
+      <button onclick="act('api/failover')">Sentinel failover</button>
+      <button onclick="act('api/kill-master')">Kill master pod</button>
+      <button onclick="act('api/backup')">Backup now</button>
+      <button class="danger" onclick="if(confirm('Delete every orders:* key as orders-api? (logical disaster)')) act('api/rogue-delete')">Disaster: rogue deploy deletes all orders</button>
     </div>
     <pre id="act-out">Pick an action. Watch the topology and the writer react.</pre>
   </section>
@@ -154,14 +154,14 @@ async function act(path) {
 }
 async function tryAcl() {
   $("acl-out").textContent = "...";
-  const r = await post("/api/acl", {identity: $("who").value, command: $("cmd").value});
+  const r = await post("api/acl", {identity: $("who").value, command: $("cmd").value});
   const reply = typeof r.reply === "object" ? JSON.stringify(r.reply, null, 1) : r.reply;
   $("acl-out").innerHTML = `<span class="${r.ok ? "ok" : "bad"}">${esc(reply)}</span>`;
 }
 function kv(pairs) { return pairs.map(([k, v]) => `<div>${k}</div><div>${v}</div>`).join(""); }
 async function refresh() {
   let s;
-  try { s = await (await fetch("/api/state")).json(); } catch (e) { $("health").className = "badge b-down"; $("health").textContent = "dashboard unreachable"; return; }
+  try { s = await (await fetch("api/state")).json(); } catch (e) { $("health").className = "badge b-down"; $("health").textContent = "dashboard unreachable"; return; }
   const healthy = s.masters.length === 1 && s.sentinel_agree && s.acl_identical && s.nodes.every(n => n.up);
   $("health").className = "badge " + (healthy ? "b-master" : "b-down");
   $("health").textContent = healthy ? "healthy" : "degraded";
@@ -199,12 +199,12 @@ async function refresh() {
 let dynButtons = "";
 async function dynCreate(prefix) {
   $("dyn-out").textContent = "...";
-  const r = await post("/api/instances/create", {prefix});
+  const r = await post("api/instances/create", {prefix});
   $("dyn-out").innerHTML = `<span class="${r.ok ? "ok" : "bad"}">${esc(r.reply)}</span>`;
 }
 async function dynDelete(ns) {
   if (!confirm(`Delete namespace ${ns}? Its Redis user and Vault credentials are revoked.`)) return;
-  const r = await post("/api/instances/delete", {namespace: ns});
+  const r = await post("api/instances/delete", {namespace: ns});
   $("dyn-out").innerHTML = `<span class="${r.ok ? "ok" : "bad"}">${esc(r.reply)}</span>`;
 }
 function renderDynamic(s) {

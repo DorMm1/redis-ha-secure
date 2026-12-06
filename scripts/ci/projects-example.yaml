@@ -1,4 +1,4 @@
-# GitOps project file (keycloak-config-gitops format) used by the tests: a static project and
+# GitOps project file (identity-manager gitops format) used by the tests: a static project and
 # a dynamic one (namespace cart-<ID>, ServiceAccount cart-api-<ID>).
 projects:
   billing:

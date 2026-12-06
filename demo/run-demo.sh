@@ -8,7 +8,7 @@
 #   demo/run-demo.sh restore [id]       rebuild Redis from a backup (default: LATEST), in place
 #   demo/run-demo.sh down               uninstall the demo and delete its namespace
 # Env: KUBE_CONTEXT, NS (redis-demo), RELEASE (demo), DEMO_PORT (8088), DEMO_VALUES (extra values file),
-#      GITOPS_DIR (../keycloak-operator/keycloak-config-gitops), PROJECT_FILES ("redis-demo.yaml")
+#      GITOPS_DIR (../identity-manager/gitops), PROJECT_FILES ("redis-demo.yaml")
 # The demo identities come from the GitOps project files that also drive Keycloak: each one
 # is nested under the umbrella's redis-ha-secure: key (a subchart only sees its own key).
 # Needs: kubectl, helm, curl, python (or python3). On Windows run it from Git Bash.
@@ -23,7 +23,7 @@ RELEASE=${RELEASE:-demo}
 FULL=$RELEASE-redis-ha
 PORT=${DEMO_PORT:-8088}
 AUTO=${AUTO:-0}
-GITOPS_DIR=${GITOPS_DIR:-$ROOT/../keycloak-operator/keycloak-config-gitops}
+GITOPS_DIR=${GITOPS_DIR:-$ROOT/../identity-manager/gitops}
 PROJECT_FILES=${PROJECT_FILES:-redis-demo.yaml}
 VALUES=()
 [ -n "${DEMO_VALUES:-}" ] && VALUES=(-f "$DEMO_VALUES")

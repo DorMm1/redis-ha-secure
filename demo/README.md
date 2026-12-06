@@ -13,7 +13,7 @@ One command deploys a complete, working showcase into namespace `redis-demo`:
 | **cart-&lt;ID&gt;** (dynamic) | Created/deleted from the dashboard: `cart-api-<ID>` gets its Redis user + Vault credentials before it starts (grant `cart:*:items:`); an impostor `cart-api` (no ID) in the same namespace is refused by Vault |
 
 The identities are not in the chart: they come from the **GitOps project file that also drives Keycloak**,
-`keycloak-operator/keycloak-config-gitops/redis-demo.yaml` (`projects.redis-demo` static, `projects.cart`
+`identity-manager/gitops/redis-demo.yaml` (`projects.redis-demo` static, `projects.cart`
 `dynamicNamespaces`). `run-demo.sh` nests it under the umbrella's `redis-ha-secure:` key
 (`GITOPS_DIR`, `PROJECT_FILES`); without it the chart refuses to render.
 
@@ -36,7 +36,7 @@ fails, so it doubles as an end-to-end test. Env: `KUBE_CONTEXT`, `DEMO_PORT` (80
 
 Plain Helm instead of the script (nest the project file under `redis-ha-secure:` first):
 ```bash
-{ echo "redis-ha-secure:"; sed 's/^/  /' ../keycloak-operator/keycloak-config-gitops/redis-demo.yaml; } > /tmp/demo-projects.yaml
+{ echo "redis-ha-secure:"; sed 's/^/  /' ../identity-manager/gitops/redis-demo.yaml; } > /tmp/demo-projects.yaml
 helm dependency build charts/redis-ha-demo
 helm upgrade --install demo charts/redis-ha-demo -n redis-demo --create-namespace -f /tmp/demo-projects.yaml --wait --timeout 20m
 kubectl -n redis-demo port-forward svc/redis-demo-dashboard 8088:8080

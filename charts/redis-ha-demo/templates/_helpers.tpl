@@ -31,22 +31,28 @@ seccompProfile: { type: RuntimeDefault }
 {{- if ne .Release.Namespace .Values.demo.namespace -}}
 {{- fail (printf "install the demo into namespace %q (demo.namespace): the catalog users are bound to it" .Values.demo.namespace) -}}
 {{- end -}}
-{{- $sec := dict "Values" (index .Values "redis-ha-secure") -}}
+{{- $sec := dict "Values" (include "demo.projectValues" . | fromJson) -}}
 {{- $users := include "redis-ha-secure.appUsers" $sec | fromJsonArray -}}
 {{- range $users -}}
 {{- if ne .namespace $.Values.demo.namespace -}}{{- fail (printf "every static demo identity must use demo.namespace (%s), got %s/%s" $.Values.demo.namespace .namespace .serviceAccount) -}}{{- end -}}
 {{- end -}}
 {{- $have := list -}}{{- range $users }}{{ $have = append $have .serviceAccount }}{{ end -}}
 {{- range list "orders-api" "report-reader" -}}
-{{- if not (has . $have) -}}{{- fail (printf "no Redis identity for %s/%s: pass the GitOps project file (keycloak-config-gitops/redis-demo.yaml) under redis-ha-secure.projects, e.g. with demo/run-demo.sh up" $.Values.demo.namespace .) -}}{{- end -}}
+{{- if not (has . $have) -}}{{- fail (printf "no Redis identity for %s/%s: pass the GitOps project file (identity-manager gitops/redis-demo.yaml) under redis-ha-secure.projects, e.g. with demo/run-demo.sh up" $.Values.demo.namespace .) -}}{{- end -}}
 {{- end -}}
 {{- if ne (printf "%s-redis-ha" .Release.Name) (include "demo.redisFullname" .) -}}{{- fail "release name too long" -}}{{- end -}}
+{{- end -}}
+
+{{/* The redis-ha-secure values as the demo sees them: the GitOps projects are read even with
+     externalCatalog (Redis then takes the users from Vault, the dashboard still needs the list). */}}
+{{- define "demo.projectValues" -}}
+{{- omit (index .Values "redis-ha-secure") "externalCatalog" | toJson -}}
 {{- end -}}
 
 {{/* Dynamic templates of the GitOps projects: JSON [{prefix, service, project}] */}}
 {{- define "demo.dynamic" -}}
 {{- $out := list -}}
-{{- range (include "redis-ha-secure.projectUsers" (dict "Values" (index .Values "redis-ha-secure")) | fromJson).dynamic -}}
+{{- range (include "redis-ha-secure.projectUsers" (dict "Values" (include "demo.projectValues" . | fromJson)) | fromJson).dynamic -}}
 {{- $out = append $out (dict "prefix" .prefix "service" .service "project" .project) -}}
 {{- end -}}
 {{- $out | toJson -}}

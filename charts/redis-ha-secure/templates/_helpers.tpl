@@ -188,7 +188,7 @@ catalog.tsv consumed by files/acl-build.sh. TAB separated, one line per ACL user
 {{- end -}}
 
 {{/*
-GitOps project files (the keycloak-config-gitops format), so one file per team drives both
+GitOps project files (the identity-manager gitops format), so one file per team drives both
 Keycloak and Redis. Only roles.redis is read here; every other role belongs to Keycloak.
   projects.<p>.namespaces         plain names -> one ACL user per service (like aclUsers);
                                   "*" patterns are Keycloak-only and ignored here
@@ -200,7 +200,10 @@ Returns JSON {"static": [<aclUsers entries>], "dynamic": [{prefix, service, proj
 */}}
 {{- define "redis-ha-secure.projectUsers" -}}
 {{- $static := list -}}{{- $dynamic := list -}}
-{{- range $pn, $p := (.Values.projects | default dict) -}}
+{{- /* externalCatalog replaces projects as the source of app users (read at runtime) */ -}}
+{{- $projects := .Values.projects | default dict -}}
+{{- if (.Values.externalCatalog).enabled }}{{ $projects = dict }}{{ end -}}
+{{- range $pn, $p := $projects -}}
   {{- if not (kindIs "map" $p) -}}{{- fail (printf "projects.%s: expected a map with namespaces / dynamicNamespaces / services" $pn) -}}{{- end -}}
   {{- range $k, $_ := $p -}}
     {{- if not (has $k (list "namespaces" "dynamicNamespaces" "services")) -}}{{- fail (printf "projects.%s: unknown key %q (allowed: namespaces, dynamicNamespaces, services)" $pn $k) -}}{{- end -}}
@@ -695,6 +698,9 @@ SUBCHART context (.Values = redis-ha values, .Values.global shared).
 {{- range $u.extraRules -}}{{- if regexMatch "\\s|\\t" . -}}{{- fail (printf "%s: extraRules entries must be single ACL tokens" $key) -}}{{- end -}}{{- end -}}
 {{- end -}}
 {{- /* Dynamic namespaces: <prefix>-<ID> / <service>-<ID> */ -}}
+{{- if .Values.externalCatalog.enabled -}}
+{{- if not (regexMatch "^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$" (toString .Values.externalCatalog.kvPath)) -}}{{- fail "externalCatalog.kvPath must be a KV path like identity-manager/redis/catalog (relative to vault.kv.mount)" -}}{{- end -}}
+{{- end -}}
 {{- $prefixes := list -}}{{- $dynSeen := dict -}}
 {{- range $d := (include "redis-ha-secure.projectUsers" . | fromJson).dynamic -}}
 {{- $where := printf "projects.%s dynamicNamespaces %q service %s" $d.project $d.prefix $d.service -}}

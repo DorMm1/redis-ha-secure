@@ -22,6 +22,8 @@
 #   --role-prefix <prefix>    (default: redis-ha-secure-<ns>-<release> = vault.auth.rolePrefix)
 #   --redis-sa <name>         ServiceAccount of the Redis pods (default: <fullname>)
 #   --enable-kv               enable the KV v2 mount if missing
+#   --catalog-path <path>     externalCatalog: let the build role READ <kv-mount>/<path>
+#                             (identity-manager's Redis catalog, e.g. identity-manager/redis/catalog)
 #   --configure-auth          enable + configure the Kubernetes auth mount for a Vault running
 #                             IN this cluster (kubernetes_host = https://kubernetes.default.svc,
 #                             Vault's own pod token as token reviewer). Skip it when your
@@ -31,7 +33,7 @@
 set -eu
 
 NS="" RELEASE="" FULLNAME="" KV_MOUNT=secret KV_PATH="" AUTH_MOUNT=kubernetes AUDIENCE=vault
-PREFIX="" REDIS_SA="" ENABLE_KV=false CONFIGURE_AUTH=false DRY=false
+PREFIX="" REDIS_SA="" ENABLE_KV=false CONFIGURE_AUTH=false DRY=false CATALOG_PATH=""
 while [ $# -gt 0 ]; do
   case "$1" in
   --namespace) NS=$2; shift ;;
@@ -44,6 +46,7 @@ while [ $# -gt 0 ]; do
   --role-prefix) PREFIX=$2; shift ;;
   --redis-sa) REDIS_SA=$2; shift ;;
   --enable-kv) ENABLE_KV=true ;;
+  --catalog-path) CATALOG_PATH=$2; shift ;;
   --configure-auth) CONFIGURE_AUTH=true ;;
   --dry-run) DRY=true ;;
   -h|--help) sed -n '2,32p' "$0" 2>/dev/null || true; exit 0 ;;
@@ -113,6 +116,7 @@ path "$D/*" {
 path "$KV_MOUNT/metadata/$KV_PATH/clients/*" {
   capabilities = ["list", "delete"]
 }
+$( [ -n "$CATALOG_PATH" ] && printf '# externalCatalog: identity-manager'"'"'s Redis catalog (read only)\npath "%s/data/%s" {\n  capabilities = ["read"]\n}\n' "$KV_MOUNT" "${CATALOG_PATH%/}" )
 path "auth/$AUTH_MOUNT/role/$PREFIX-clients" {
   capabilities = ["create", "read", "update"]
   allowed_parameters = {

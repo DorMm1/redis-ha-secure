@@ -37,7 +37,7 @@ redis-ha-secure:
     address: http://vault.vault.svc:8200
 
   # The identities are NOT declared here: they come from the GitOps project file that also
-  # drives Keycloak (keycloak-operator/keycloak-config-gitops/redis-demo.yaml), nested under
+  # drives Keycloak (identity-manager/gitops/redis-demo.yaml), nested under
   # this key by demo/run-demo.sh (GITOPS_DIR, PROJECT_FILES):
   #   projects.redis-demo  static users orders-api + report-reader (the intruder has none)
   #   projects.cart        dynamicNamespaces [cart]: cart-<ID> / cart-api-<ID>, created and

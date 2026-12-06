@@ -156,6 +156,14 @@ acl-build.sh (+ vault-ca.crt); "token" (Kubernetes API) is only needed for the l
     # that created a dynamic namespace can start its workloads right after this Job.
     - { name: APPLY_WAIT_SECONDS, value: {{ $root.Values.jobs.activeDeadlineSeconds | toString | quote }} }
     {{- end }}
+    {{- if $root.Values.externalCatalog.enabled }}
+    # identity-manager's catalog (KV path under KV_MOUNT) + this cluster's own additions
+    - { name: EXTERNAL_CATALOG_PATH, value: {{ $root.Values.externalCatalog.kvPath | quote }} }
+    - { name: USERNAME_PREFIX, value: {{ $root.Values.acl.usernamePrefix | quote }} }
+    - { name: APP_EXTRA_RULES, value: {{ join " " ($root.Values.acl.appUserExtraRules | default list) | quote }} }
+    - name: SENTINEL_CLIENT_RULES
+      value: {{ ternary (include "redis-ha-secure.oneLine" $root.Values.acl.sentinelClientRules) "-" (eq (include "redis-ha-secure.sentinelClientAccess" $root) "true") | quote }}
+    {{- end }}
   resources: {{- toYaml $root.Values.jobs.resources | nindent 4 }}
   securityContext: {{- toYaml $root.Values.jobs.containerSecurityContext | nindent 4 }}
   volumeMounts:
@@ -261,7 +269,7 @@ subjects:
   - kind: ServiceAccount
     name: {{ .sa }}
     namespace: {{ $root.Release.Namespace }}
-{{- if $dynamic }}
+{{- if or $dynamic $root.Values.externalCatalog.enabled }}
 {{- $cname := printf "%s-%s" $root.Release.Namespace $name | trunc 63 | trimSuffix "-" }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1

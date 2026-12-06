@@ -289,7 +289,7 @@ user system.serviceaccount.orders.orders-api reset on #<sha> resetkeys ~orders:*
   in the PR like any other: they span every key that matches.
 
 ### GitOps project files (shared with Keycloak)
-The same per-team files that drive the Keycloak realm (`keycloak-operator/keycloak-config-gitops/project-*.yaml`)
+The same per-team files that drive the Keycloak realm (`identity-manager/gitops/project-*.yaml`)
 can be passed to this chart (`helm upgrade ... -f project-a.yaml`). Only `roles.redis` is read:
 ```yaml
 projects:
@@ -306,6 +306,22 @@ projects:
             - scripting: true
 ```
 `aclUsers` and `projects` can be combined; the same `<ns>/<sa>` declared twice fails the render.
+
+### External catalog (identity-manager)
+With `externalCatalog.enabled`, the app users come from the catalog **identity-manager** publishes to
+Vault (`<vault.kv.mount>/<externalCatalog.kvPath>`, default `identity-manager/redis/catalog`) instead of
+`projects`; `aclUsers` still apply. The build step (deploy hook and acl-sync) reads it at runtime, so a
+change in git reaches every cluster without a Redis deploy: identity-manager publishes, then starts each
+cluster's acl-sync and waits for it.
+- The catalog holds users and rule strings only. Each cluster generates its **own** passwords
+  (`clients/<ns>/<sa>` under its own base), appends `acl.appUserExtraRules` and the Sentinel discovery
+  rules, and expands the dynamic templates from its live namespaces.
+- Defense in depth: every rule must have the `resetkeys ... -@all ...` shape and may not contain password,
+  all-keys/channels or all-commands tokens; names are validated. A missing or invalid catalog stops the
+  build, so nothing is ever removed because of it.
+- Network access for catalog users is runtime-managed like dynamic instances (`<fullname>-dynamic-clients`
+  NetworkPolicy and Linkerd objects).
+- Vault: `vault/bootstrap.sh ... --catalog-path identity-manager/redis/catalog` lets the build role read it.
 
 ### Dynamic namespaces
 `projects.<p>.dynamicNamespaces: [<prefix>]` serves namespaces created at runtime: namespace `<prefix>-<ID>` with

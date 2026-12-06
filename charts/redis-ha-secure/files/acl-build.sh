@@ -271,6 +271,46 @@ cat "$CATALOG" >"$W/catalog.tsv"
 if [ "$LEGACY" = true ]; then cat "$LEGACY_CATALOG" >>"$W/catalog.tsv"; fi
 
 # -----------------------------------------------------------------------------
+# 3-. External catalog (externalCatalog: identity-manager publishes it to Vault).
+#     {"version": 1, "static": [{namespace, serviceAccount, rules}],
+#      "dynamic": [{prefix, service, rules}]}  ->  app / dyn lines like the chart renders,
+#     plus this cluster's acl.appUserExtraRules and Sentinel discovery rules.
+#     Missing or invalid -> abort: an empty catalog would remove every user.
+# -----------------------------------------------------------------------------
+: >"$W/ext-clients"
+if [ -n "${EXTERNAL_CATALOG_PATH:-}" ]; then
+  code=$(vapi GET "${KV_MOUNT}/data/${EXTERNAL_CATALOG_PATH}")
+  [ "$code" = 200 ] || die "external catalog ${KV_MOUNT}/${EXTERNAL_CATALOG_PATH}: HTTP ${code} $(verr) (published by identity-manager's redis-catalog Job; build role needs read: vault/bootstrap.sh --catalog-path)"
+  jq -r '.data.data.catalog // empty' "$W/resp" >"$W/ext.json"
+  rm -f "$W/resp"
+  jq -e '.version == 1 and (.static | type == "array") and (.dynamic | type == "array")' "$W/ext.json" >/dev/null 2>&1 \
+    || die "external catalog ${EXTERNAL_CATALOG_PATH}: not a version 1 catalog"
+  # Every rule string is the model "resetkeys ... -@all ...": no password, all-keys/channels
+  # or all-commands tokens may ever come from outside this cluster.
+  bad_rule=$(set -f; jq -r '[.static[], .dynamic[]] | map(.rules) | .[]' "$W/ext.json" | while read -r rules; do
+    case "$rules" in "resetkeys "*" -@all "*) ;; *) echo "not resetkeys ... -@all: ${rules:0:80}"; continue ;; esac
+    for tok in $rules; do
+      case "$tok" in
+      on | off | nopass | resetpass | reset | allkeys | allchannels | allcommands | +@all | '~*' | '&*' | '%R~*' | '%W~*' | '%RW~*' | '<'* | '>'* | '#'* | '!'*)
+        echo "forbidden token '${tok}'" ;;
+      esac
+    done
+  done | head -n1)
+  [ -z "$bad_rule" ] || die "external catalog ${EXTERNAL_CATALOG_PATH}: ${bad_rule}"
+  bad_name=$(jq -r '(.static[] | "\(.namespace) \(.serviceAccount)"), (.dynamic[] | "\(.prefix) \(.service)")' "$W/ext.json" \
+    | grep -vE '^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])? [a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$' | head -n1 || true)
+  [ -z "$bad_name" ] || die "external catalog ${EXTERNAL_CATALOG_PATH}: invalid namespace/prefix or ServiceAccount '${bad_name}'"
+  jq -r --arg up "$USERNAME_PREFIX" --arg ex "${APP_EXTRA_RULES:-}" --arg sr "${SENTINEL_CLIENT_RULES:--}" '
+    def r: .rules + (if $ex != "" then " " + $ex else "" end);
+    (.static[] | ["app", "\($up).\(.namespace).\(.serviceAccount)", .namespace, .serviceAccount,
+                  "redis-acl-\(.serviceAccount)", "-", "password", r, $sr] | join("\t")),
+    (.dynamic[] | ["dyn", .prefix, .service, $up, r, $sr] | join("\t"))' "$W/ext.json" >>"$W/catalog.tsv"
+  jq -r '.static[] | "\(.namespace)\t\(.serviceAccount)"' "$W/ext.json" >"$W/ext-clients"
+  log "external catalog ${EXTERNAL_CATALOG_PATH}: $(jq '.static | length' "$W/ext.json") static users, $(jq '.dynamic | length' "$W/ext.json") dynamic templates"
+  rm -f "$W/ext.json"
+fi
+
+# -----------------------------------------------------------------------------
 # 3a. Dynamic namespaces (projects.*.dynamicNamespaces). A "dyn" line is a template:
 #     dyn <prefix> <service> <usernamePrefix> <redisRules> <sentinelRules>
 #     Every ACTIVE namespace <prefix>-<ID> becomes one user for ServiceAccount
@@ -300,6 +340,9 @@ if [ -s "$W/dyn-prefixes" ]; then
   log "dynamic namespaces ($(tr '\n' ' ' <"$W/dyn-prefixes" | sed 's/ $//')): $(grep -c . "$W/dyn-instances" || true) live instance user(s)"
   rm -f "$W/namespaces" "$W/static-users" "$W/err"
 fi
+# External-catalog static users get their network access the same way as dynamic instances
+# (Helm cannot render them: they are only known at runtime).
+cat "$W/ext-clients" >>"$W/dyn-instances"
 
 napps=0
 : >"$W/client-sas"

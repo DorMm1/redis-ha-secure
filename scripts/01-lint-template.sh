@@ -84,6 +84,14 @@ if helm template "$RELEASE" "$CHART" -n "$NS" "${args[@]}" -f "$PROJ" >"$p" 2>"$
 else
   bad "helm template with a project file: $(cat "$OUT/err")"
 fi
+e="$OUT/external.yaml"
+if helm template "$RELEASE" "$CHART" -n "$NS" "${args[@]}" -f "$PROJ" --set externalCatalog.enabled=true >"$e" 2>"$OUT/err"; then
+  check "externalCatalog: build step reads identity-manager's catalog from Vault (path + cluster rules in env)" bash -c "grep -q 'name: EXTERNAL_CATALOG_PATH, value: \"identity-manager/redis/catalog\"' '$e' && grep -q 'name: SENTINEL_CLIENT_RULES' '$e' && grep -q 'name: USERNAME_PREFIX' '$e'"
+  check "externalCatalog: projects values are ignored (the catalog replaces them), aclUsers kept" bash -c "! grep -qP '\t(billing|cart)\t' '$e' && grep -qP 'app\tsystem\.serviceaccount\.orders\.orders-api' '$e'"
+  check "externalCatalog: build + acl-sync may list namespaces" bash -c "[ \$(grep -c '^kind: ClusterRole\$' '$e') -eq 2 ]"
+else
+  bad "helm template with externalCatalog: $(cat "$OUT/err")"
+fi
 
 info "negative tests (rendering must FAIL)"
 neg() { # <description> <helm --set args...>
@@ -285,7 +293,7 @@ info "demo chart (charts/redis-ha-demo, umbrella over redis-ha-secure)"
 DEMO=$ROOT/charts/redis-ha-demo
 if helm dependency build "$DEMO" >/dev/null 2>"$OUT/err"; then
   # The demo identities live in the GitOps project file shared with Keycloak (other repo).
-  DEMO_PROJ_SRC="${GITOPS_DIR:-$ROOT/../keycloak-operator/keycloak-config-gitops}/redis-demo.yaml"
+  DEMO_PROJ_SRC="${GITOPS_DIR:-$ROOT/../identity-manager/gitops}/redis-demo.yaml"
   if [ -f "$DEMO_PROJ_SRC" ]; then
     { echo "redis-ha-secure:"; sed -e 's/\r$//' -e 's/^/  /' "$DEMO_PROJ_SRC"; } >"$OUT/demo-projects.yaml"
   else

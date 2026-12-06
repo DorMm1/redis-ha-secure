@@ -733,7 +733,7 @@ acl:
 aclUsers: []
 
 # -----------------------------------------------------------------------------
-# GitOps project files: the SAME files that drive Keycloak (keycloak-config-gitops/
+# GitOps project files: the SAME files that drive Keycloak (identity-manager gitops/
 # project-*.yaml), passed with `-f`. Only roles.redis is read; other roles are ignored.
 #   projects:
 #     orders:
@@ -755,6 +755,22 @@ aclUsers: []
 # BEFORE deploying the workloads and waits for it (README "Dynamic namespaces").
 # -----------------------------------------------------------------------------
 projects: {}
+
+# -----------------------------------------------------------------------------
+# External catalog: the Redis ACL users published by identity-manager to Vault
+# (<vault.kv.mount>/<kvPath>, written by its redis-catalog Job, users + rules only).
+# When enabled it REPLACES `projects` as the source of app users (aclUsers still
+# apply): the build step (deploy hook and acl-sync) reads it at runtime, so a change
+# in git reaches this cluster without a deploy - identity-manager triggers acl-sync.
+# This cluster still generates its own passwords, appends acl.appUserExtraRules and
+# the Sentinel discovery rules, expands dynamic templates and grants network access
+# (the -dynamic-clients NetworkPolicy / Linkerd objects) to every catalog user.
+# A missing catalog stops the build (nothing is removed). The build role needs read
+# on that path: vault/bootstrap.sh --catalog-path <kvPath>.
+# -----------------------------------------------------------------------------
+externalCatalog:
+  enabled: false
+  kvPath: identity-manager/redis/catalog
 
 # -----------------------------------------------------------------------------
 # Vault: the only credential store (README "Credentials in Vault").

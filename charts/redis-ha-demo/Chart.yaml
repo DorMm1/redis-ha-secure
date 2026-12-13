@@ -6,9 +6,9 @@ description: >-
   intruder), an in-cluster S3 store for off-cluster-style backups, and a web dashboard
   to trigger failovers, ACL checks, backups and a logical disaster, then restore.
 type: application
-version: 2.0.0
+version: 2.1.0
 appVersion: "8.8.4"
 dependencies:
   - name: redis-ha-secure
-    version: 2.0.0
+    version: 2.1.0
     repository: file://../redis-ha-secure

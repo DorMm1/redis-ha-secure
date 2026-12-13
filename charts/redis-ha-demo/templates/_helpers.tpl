@@ -60,7 +60,7 @@ seccompProfile: { type: RuntimeDefault }
 
 {{/* ---------------- Vault (credentials of the demo workloads) ---------------- */}}
 {{- define "demo.vaultData" -}}
-{{- printf "%s/data/redis-ha-secure/%s/%s/%s" (index .root.Values "redis-ha-secure").vault.kv.mount .root.Release.Namespace .root.Release.Name .rel -}}
+{{- printf "%s/data/%s/%s" (index .root.Values "redis-ha-secure").vault.kv.mount (default (printf "%s_%s" .root.Release.Namespace .root.Release.Name) (index .root.Values "redis-ha-secure").vault.kv.path | trimSuffix "/") .rel -}}
 {{- end -}}
 
 {{- define "demo.rolePrefix" -}}

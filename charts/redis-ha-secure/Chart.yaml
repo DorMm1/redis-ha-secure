@@ -7,7 +7,7 @@ description: >-
   restarts, Linkerd policies, NetworkPolicy and PrometheusRules. Every credential
   lives in HashiCorp Vault (no Kubernetes Secrets), delivered by Vault Agent.
 type: application
-version: 2.0.0
+version: 2.1.0
 appVersion: "8.8.4"
 keywords:
   - redis

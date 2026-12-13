@@ -802,7 +802,8 @@ vault:
   kv:
     # KV version 2 mount.
     mount: secret
-    # Base path inside the mount. Empty = redis-ha-secure/<namespace>/<release>.
+    # Base path inside the mount. Empty = <namespace>_<release> ("_" never occurs in either name).
+    # Changing it on a running release = new passwords: pin the old value before upgrading.
     path: ""
   agent:
     # ConfigMap with the Redis pods' agent config (config.hcl / config-init.hcl), named in

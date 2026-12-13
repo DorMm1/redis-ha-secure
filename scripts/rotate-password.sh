@@ -14,7 +14,7 @@
 # <kv-path> = <vault.kv.mount>/<vault.kv.path>/clients/<ns>/<sa>   catalog user
 #             <vault.kv.mount>/<vault.kv.path>/infra/<identity>    infra user (acl-admin,
 #             replica-user, sentinel-user, sentinel-peer, exporter-user, backup-user, ...)
-#   e.g. secret/redis-ha-secure/redis/redis/clients/orders/orders-api
+#   e.g. secret/redis_redis/clients/orders/orders-api
 # Infra users: the reload step also switches masterauth / Sentinel auth-pass at runtime,
 # acl-admin falls back to password-previous, the exporter reloads its password file.
 #
@@ -23,7 +23,7 @@
 # Secret values never appear on a command line: they travel as JSON on stdin.
 set -euo pipefail
 export MSYS_NO_PATHCONV=1
-step=${1:?start|finish} path=${2:?kv path, e.g. secret/redis-ha-secure/<ns>/<release>/clients/<ns>/<sa>}
+step=${1:?start|finish} path=${2:?kv path, e.g. secret/<ns>_<release>/clients/<ns>/<sa>}
 read -r -a VAULT <<<"${VAULT_CMD:-vault}"
 json_str() { local v=$1; v=${v//\\/\\\\}; v=${v//\"/\\\"}; printf '"%s"' "$v"; }
 case "$step" in

@@ -25,7 +25,7 @@ EXTRA_VALUES=${EXTRA_VALUES:-$CHART/values-demo.yaml}
 CLIENT_VAULT_ANNOTATIONS="vault.hashicorp.com/agent-inject: \"true\", vault.hashicorp.com/agent-pre-populate-only: \"true\", vault.hashicorp.com/agent-configmap: redis-client-vault, vault.hashicorp.com/secret-volume-path: /creds, vault.hashicorp.com/agent-service-account-token-volume-name: token, config.linkerd.io/skip-outbound-ports: \"8200\", vault.hashicorp.com/agent-limits-cpu: 100m, vault.hashicorp.com/agent-limits-mem: 64Mi, vault.hashicorp.com/agent-requests-cpu: 10m, vault.hashicorp.com/agent-requests-mem: 32Mi"
 VAULT_NS=${VAULT_NS:-vault}
 KV_MOUNT=${KV_MOUNT:-secret}
-KV_BASE=${KV_BASE:-redis-ha-secure/$NS/$RELEASE}
+KV_BASE=${KV_BASE:-${NS}_${RELEASE}}
 HAPROXY=${HAPROXY:-0} # 1 = HAProxy mode (values-haproxy.yaml); clients connect via HAProxy
 
 # KUBE_CONTEXT pins every kubectl/helm call (also in child scripts) to one cluster.

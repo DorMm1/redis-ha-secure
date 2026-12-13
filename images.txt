@@ -1,4 +1,4 @@
-redis-ha-secure 2.0.0 - container images (air-gapped install)
+redis-ha-secure 2.1.0 - container images (air-gapped install)
 ================================================================
 
 Mirror every image below into your internal registry, keeping the repository path and

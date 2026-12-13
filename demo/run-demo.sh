@@ -106,7 +106,7 @@ acl() { # <identity> <expect-regex> <command...>
 # Throw-away Vault (dev mode) + the demo-only roles. Credentials never touch a Kubernetes
 # Secret: redis-ha-secure generates them in Vault, every workload reads its own.
 vault_setup() {
-  local p="redis-ha-secure-$NS-$RELEASE" d="secret/data/redis-ha-secure/$NS/$RELEASE" kv="secret/redis-ha-secure/$NS/$RELEASE"
+  local p="redis-ha-secure-$NS-$RELEASE" d="secret/data/${NS}_${RELEASE}" kv="secret/${NS}_${RELEASE}"
   NS=$NS RELEASE=$RELEASE "$ROOT/scripts/ci/vault-dev.sh" "$NS/$RELEASE" >/dev/null || { echo "Vault setup failed"; return 1; }
   vexec() { kubectl -n "${VAULT_NS:-vault}" exec -i deploy/vault -- "$@"; }
   # dashboard: acl-admin + the demo apps' credentials; store: the S3 access key

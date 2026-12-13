@@ -77,7 +77,7 @@ scripts/                   test scripts 01-07 + 09, rotate-password.sh, ci/ (kin
 
 ```
                  workload namespaces (catalog)                    HashiCorp Vault (KV v2)
-   orders/orders-api ─┐   reporting/report-reader ─┐     <mount>/redis-ha-secure/<ns>/<release>/
+   orders/orders-api ─┐   reporting/report-reader ─┐     <mount>/<ns>_<release>/
      injected agent: clients/orders/orders-api     │       infra/<identity>   acl   clients/<ns>/<sa>
                       │ mTLS (Linkerd, SA identity)│       dr-storage                  
                       ▼                            ▼                 ▲  Kubernetes auth (SA tokens)
@@ -359,7 +359,7 @@ dynamic credentials are only reported).
 The chart never creates, mounts or references a Kubernetes Secret (asserted by test 01 on every rendered
 variant, and by test 02 on the live namespace). Vault (KV v2) is the only credential store:
 
-| Vault path (`<mount>/<base>/…`, base = `vault.kv.path`, default `redis-ha-secure/<ns>/<release>`) | Written by | Read by |
+| Vault path (`<mount>/<base>/…`, base = `vault.kv.path`, default `<ns>_<release>`) | Written by | Read by |
 |---|---|---|
 | `infra/<identity>` `{password, password-previous?}` for `acl-admin`, `exporter-user`, `replica-user`, `sentinel-user`, `sentinel-peer` (+ `backup-user`) | build Job: generated **once**, never changed | reload/drift/apply Jobs (`acl-admin`, runtime auth), Redis pods (`exporter-user`), backup Job |
 | `acl` (`users.acl`, `sentinel-users.acl`, `redis-infra.conf`, `sentinel-infra.conf`, revisions) | build Job (hashes only, plus the replication/Sentinel include files) | Redis pods, reload/drift Jobs |
@@ -394,9 +394,9 @@ variant, and by test 02 on the live namespace). Vault (KV v2) is the only creden
   ```yaml
   vault.hashicorp.com/agent-inject: "true"
   vault.hashicorp.com/role: redis-ha-secure-redis-redis-clients
-  vault.hashicorp.com/agent-inject-secret-redis: secret/data/redis-ha-secure/redis/redis/clients/orders/orders-api
+  vault.hashicorp.com/agent-inject-secret-redis: secret/data/redis_redis/clients/orders/orders-api
   vault.hashicorp.com/agent-inject-template-redis: |
-    {{- with secret "secret/data/redis-ha-secure/redis/redis/clients/orders/orders-api" -}}
+    {{- with secret "secret/data/redis_redis/clients/orders/orders-api" -}}
     REDIS_USERNAME={{ .Data.data.username }}
     REDIS_PASSWORD={{ .Data.data.password }}
     REDIS_ADDRESS={{ index .Data.data "redis-address" }}
@@ -410,10 +410,14 @@ variant, and by test 02 on the live namespace). Vault (KV v2) is the only creden
 - Credentials of users that leave the catalog stay in Vault (their ACL user is removed). Delete the path if you want.
 
 **One-time Vault setup** (per release, by whoever administers Vault): [vault/bootstrap.sh](vault/bootstrap.sh)
-creates the policies and roles. It is idempotent and POSIX `sh` + `vault` CLI, so it also runs inside a Vault pod:
+creates the policies and roles. It is idempotent and POSIX `sh`. Every `vault` command runs inside the Vault
+server pod through `kubectl exec` (no local vault CLI), after `vault login` with the root token:
 ```bash
-vault/bootstrap.sh --namespace redis --release redis            # VAULT_ADDR + an admin token in the env
-# or:  kubectl exec -i -n vault vault-0 -- sh -s -- --namespace redis --release redis < vault/bootstrap.sh
+VAULT_ROOT_TOKEN=<token> vault/bootstrap.sh --namespace redis --release redis   # no VAULT_ROOT_TOKEN: prompted
+#   --vault-namespace vault / --vault-pod vault-0 / --vault-container vault: where Vault runs (these defaults);
+#   the login token file in the pod is removed on exit.
+#   --local: use the local vault CLI instead (VAULT_ADDR + VAULT_TOKEN); also automatic without kubectl, e.g.
+#   kubectl exec -i -n vault vault-0 -- sh -s -- --namespace redis --release redis < vault/bootstrap.sh
 #   --dry-run prints the policies; --kv-mount/--kv-path/--auth-mount/--audience/--role-prefix match values.yaml;
 #   --enable-kv / --configure-auth only for a fresh (e.g. dev) Vault.
 ```
@@ -499,7 +503,7 @@ kubectl -n redis logs -f job/redis-redis-ha-acl-reload -c acl-reload
 ```
 Raw equivalent, for emergencies only. Wait until every pod's `acl-watch` log shows the new revision first.
 ```bash
-PW=$(vault kv get -field=password secret/redis-ha-secure/redis/redis/infra/acl-admin)
+PW=$(vault kv get -field=password secret/redis_redis/infra/acl-admin)
 for i in 0 1 2; do for port in 6379 26379; do
   kubectl -n redis exec redis-redis-ha-server-$i -c redis -- sh -c \
     "REDISCLI_AUTH='$PW' redis-cli --no-auth-warning --user acl-admin -p $port ACL LOAD"
@@ -573,6 +577,12 @@ Linkerd and Vault are wired **only through annotations** (`linkerd.io/inject`, `
    (test 01 renders the full HAProxy + DR variant this way).
 4. Install the Vault Agent Injector and Linkerd from the same registry (their charts' image values). The
    injected agent image comes from the injector configuration, not from this chart.
+
+### Upgrading 2.0.x → 2.1: Vault base path default
+The default `vault.kv.path` changed from `redis-ha-secure/<ns>/<release>` to `<ns>_<release>`. A release
+that relies on the default would move to an empty base and get **new passwords** (and its workloads a new path).
+Before upgrading, pin the old base: `vault.kv.path: redis-ha-secure/<ns>/<release>` (`bootstrap.sh` re-runs then
+need `--kv-path redis-ha-secure/<ns>/<release>`). New releases use the short default.
 
 ### Upgrading from 1.x (Kubernetes Secrets → Vault, in place, no password change)
 Requires `vault/bootstrap.sh` for the release first. Two deploys, each one rolling restart:
@@ -688,7 +698,7 @@ Design choices (best practices):
 
 Storage credentials example (S3, written to Vault once, never in git or in a Kubernetes Secret):
 ```bash
-vault kv put secret/redis-ha-secure/redis/redis/dr-storage \
+vault kv put secret/redis_redis/dr-storage \
   RCLONE_CONFIG_S3_TYPE=s3 RCLONE_CONFIG_S3_PROVIDER=AWS RCLONE_CONFIG_S3_REGION=eu-west-1 \
   RCLONE_CONFIG_S3_ACCESS_KEY_ID=... RCLONE_CONFIG_S3_SECRET_ACCESS_KEY=... RCLONE_CONFIG_S3_SERVER_SIDE_ENCRYPTION=aws:kms
 # values: dr.storage.remote: "s3:acme-redis-backups/prod/redis", dr.backup.enabled: true

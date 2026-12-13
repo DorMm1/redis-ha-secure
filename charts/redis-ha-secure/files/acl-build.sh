@@ -130,6 +130,7 @@ kv_put() {
   code=$(vapi POST "${KV_MOUNT}/data/${KV_BASE}/$1" "$W/put.json")
   rm -f "$W/put.json" "$W/resp"
   if [ "$code" = 400 ] && [ -n "${3:-}" ] && [ "${KV_CAS_SOFT:-}" = 1 ]; then return 2; fi
+  [ "$code" != 404 ] || die "Vault write ${KV_MOUNT}/${KV_BASE}/$1 failed: HTTP 404 - no KV v2 mount ${KV_MOUNT}/ (vault.kv.mount; vault/bootstrap.sh --enable-kv creates it)"
   [ "$code" = 200 ] || [ "$code" = 204 ] || die "Vault write ${KV_MOUNT}/${KV_BASE}/$1 failed: HTTP ${code}"
 }
 

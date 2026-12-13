@@ -45,7 +45,7 @@ check "Linkerd: outbound 8200 skipped (init agent runs before the proxy) on Redi
 check "agent ConfigMap: config-init.hcl + config.hcl, no vault{} block (injector sets VAULT_ADDR)" bash -c "awk '/name: redis-ha-vault-agent\$/,/^---/' '$y' | grep -q 'config-init.hcl:' && awk '/name: redis-ha-vault-agent\$/,/^---/' '$y' | grep -q 'config.hcl:' && ! grep -qE '^\s+vault \{' '$y'"
 check "Jobs: injector pre-populate-only (no sidecar keeps Jobs alive)" grep -q 'vault.hashicorp.com/agent-pre-populate-only: "true"' "$y"
 check "Vault Agent: projected SA token with audience vault" bash -c "grep -A3 'serviceAccountToken' '$y' | grep -q 'audience: vault'"
-check "Vault Agent config: Kubernetes auth, role <prefix>-redis, ACL + exporter templates" bash -c "grep -q 'role = \"redis-ha-secure-$NS-$RELEASE-redis\"' '$y' && grep -q 'secret/data/redis-ha-secure/$NS/$RELEASE/acl' '$y' && grep -q 'exporter-password.json' '$y'"
+check "Vault Agent config: Kubernetes auth, role <prefix>-redis, ACL + exporter templates" bash -c "grep -q 'role = \"redis-ha-secure-$NS-$RELEASE-redis\"' '$y' && grep -q 'secret/data/${NS}_${RELEASE}/acl' '$y' && grep -q 'exporter-password.json' '$y'"
 check "exporter reads its password from the Vault-rendered file" grep -q 'REDIS_PASSWORD_FILE' "$y"
 check "subchart auth off (no AUTH env from a Secret)" bash -c "! grep -qE 'name: (AUTH|SENTINELAUTH)\$' '$y'"
 check "linkerd opaque-ports lists 6379 and 26379" grep -q 'config.linkerd.io/opaque-ports: 6379,26379' "$y"

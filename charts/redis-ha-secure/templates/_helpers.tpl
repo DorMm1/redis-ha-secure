@@ -327,7 +327,7 @@ JSON; null members when the feature is disabled.
 {{/* ============================ Vault ============================ */}}
 {{/* Base path inside the KV v2 mount. */}}
 {{- define "redis-ha-secure.vaultBase" -}}
-{{- default (printf "redis-ha-secure/%s/%s" .Release.Namespace .Release.Name) .Values.vault.kv.path | trimSuffix "/" -}}
+{{- default (printf "%s_%s" .Release.Namespace .Release.Name) .Values.vault.kv.path | trimSuffix "/" -}}
 {{- end -}}
 
 {{- define "redis-ha-secure.vaultRolePrefix" -}}

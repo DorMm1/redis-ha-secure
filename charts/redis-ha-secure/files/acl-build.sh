@@ -366,6 +366,13 @@ while IFS=$'\t' read -r kind f1 f2 f3 f4 f5 f6 f7 f8; do
     fi
     if [ "$target" = redis ]; then echo "$line" >>"$W/redis.body"; else echo "$line" >>"$W/sentinel.body"; fi
     ;;
+  fixed)
+    # acl.devUser (DEV ONLY): the hash is rendered from the values, no Vault involved.
+    target=$f1 user=$f2 hash=$f3 rules=$f4
+    [ "$target" = redis ] || die "fixed user ${user}: only target redis is supported"
+    echo "user ${user} reset on ${hash} ${rules}" >>"$W/redis.body"
+    log "fixed user ${user} (acl.devUser, DEV ONLY) added"
+    ;;
   app)
     user=$f1 ns=$f2 sa=$f3 cred=$f4 pwsec=$f5 pwkey=$f6 rrules=$f7 srules=$f8
     rel="clients/${ns}/${sa}"
@@ -415,18 +422,20 @@ done <"$W/catalog.tsv"
 # -----------------------------------------------------------------------------
 # 4. Vault client role: catalog ServiceAccounts may log in; the templated policy
 #    (bootstrap.sh) limits each one to its OWN clients/<ns>/<sa> path.
+#    token_policies is sent as a STRING: Vault < 1.21 matches a JSON list against the
+#    policy's allowed_parameters as one value and denies it (403).
 # -----------------------------------------------------------------------------
 if [ "$napps" -gt 0 ]; then
   jq -n --rawfile sas "$W/client-sas" --rawfile nss "$W/client-nss" --arg pol "$CLIENT_POLICY" --arg aud "${CLIENT_AUDIENCE:-}" '
     {bound_service_account_names: ($sas | split("\n") | map(select(. != "")) | unique),
      bound_service_account_namespaces: ($nss | split("\n") | map(select(. != "")) | unique),
-     token_policies: [$pol], token_ttl: "1h", token_max_ttl: "24h"}
+     token_policies: $pol, token_ttl: "1h", token_max_ttl: "24h"}
     + (if $aud != "" then {audience: $aud} else {} end)' >"$W/role.json"
   code=$(vapi GET "auth/${VAULT_AUTH_MOUNT}/role/${CLIENT_ROLE}")
   same=false
   if [ "$code" = 200 ]; then
     cur_role=$(jq -S '.data | {bound_service_account_names, bound_service_account_namespaces, token_policies} | map_values(sort)' "$W/resp")
-    want_role=$(jq -S '{bound_service_account_names, bound_service_account_namespaces, token_policies} | map_values(sort)' "$W/role.json")
+    want_role=$(jq -S '{bound_service_account_names, bound_service_account_namespaces, token_policies: [.token_policies]} | map_values(sort)' "$W/role.json")
     [ "$cur_role" = "$want_role" ] && same=true
   fi
   if [ "$same" = false ]; then

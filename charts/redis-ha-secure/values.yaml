@@ -621,6 +621,24 @@ acl:
   # ["-scan", "-randomkey"] to stop key-name enumeration across tenants; see README pitfalls).
   appUserExtraRules: []
 
+  # DEV ONLY - leave disabled in production. One human login with a FIXED username and
+  # password, for tools such as RedisInsight on a developer PC through
+  #   kubectl -n <ns> port-forward svc/<release>-redis-ha-haproxy 6379:6379
+  # It is not a catalog (ServiceAccount) user: no Vault path, no NetworkPolicy/Linkerd
+  # access (port-forward does not need any), Redis nodes only (not the Sentinels).
+  # The password sits in these values (and so in Helm's release Secret); the cluster only
+  # gets its SHA-256 in the rendered ACL files. Change it = change the value + deploy.
+  devUser:
+    enabled: false
+    username: developer
+    password: ""
+    # Browse/edit every key, server info, slow log, client list (what RedisInsight uses).
+    # No pub/sub channels (protects Sentinel's __sentinel__:hello), no FLUSHALL/FLUSHDB,
+    # no admin commands (CONFIG SET, ACL, SHUTDOWN, replication, ...).
+    rules: >-
+      resetkeys ~* resetchannels -@all +@read +@write +@connection +@transaction
+      -@admin -@dangerous +info +config|get +client|list +slowlog|get +module|list
+
   # Catalog users on the SENTINELS (same username/password as on Redis) so that
   # Sentinel-aware clients can discover the master.
   #   auto  = only when HAProxy is disabled (in HAProxy mode clients never reach Sentinel)

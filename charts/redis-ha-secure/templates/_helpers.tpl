@@ -147,6 +147,7 @@ Rules:
 {{/*
 catalog.tsv consumed by files/acl-build.sh. TAB separated, one line per ACL user.
   infra <TAB> target(redis|sentinel) <TAB> username <TAB> vault identity ("-" = nopass) <TAB> rules
+  fixed <TAB> target(redis) <TAB> username <TAB> #<sha256 of the password> <TAB> rules   (acl.devUser, DEV ONLY)
   app   <TAB> username <TAB> namespace <TAB> serviceAccount <TAB> legacyCredentialsSecret <TAB> legacyPwSecret <TAB> legacyPwKey <TAB> redisRules <TAB> sentinelRules
 */}}
 {{- define "redis-ha-secure.catalog" -}}
@@ -166,6 +167,10 @@ catalog.tsv consumed by files/acl-build.sh. TAB separated, one line per ACL user
 {{ printf "infra%ssentinel%sdefault%s-%s%s" $tab $tab $tab $tab (include "redis-ha-secure.oneLine" $r.sentinelDefault) }}
 {{ printf "infra%ssentinel%sacl-admin%sacl-admin%s%s" $tab $tab $tab $tab (include "redis-ha-secure.oneLine" $r.sentinelAclAdmin) }}
 {{ printf "infra%ssentinel%ssentinel-peer%ssentinel-peer%s%s" $tab $tab $tab $tab (include "redis-ha-secure.oneLine" $r.sentinelPeer) }}
+{{- /* ---- DEV ONLY: fixed-password human login (acl.devUser), Redis nodes only ---- */ -}}
+{{- with .Values.acl.devUser }}{{- if .enabled }}
+{{ printf "fixed%sredis%s%s%s#%s%s%s" $tab $tab (toString .username) $tab (sha256sum (toString .password)) $tab (include "redis-ha-secure.oneLine" .rules) }}
+{{- end }}{{- end }}
 {{- /* ---- Apps ---- */ -}}
 {{- $root := . -}}
 {{- range (include "redis-ha-secure.appUsers" . | fromJsonArray) }}
@@ -575,6 +580,20 @@ SUBCHART context (.Values = redis-ha values, .Values.global shared).
 {{- if not (has $vport (splitList "," (toString (index .a "config.linkerd.io/skip-outbound-ports")))) -}}{{- fail (printf "%s[config.linkerd.io/skip-outbound-ports] must list the Vault port %s: the injected vault-agent-init runs before the Linkerd proxy" .where $vport) -}}{{- end -}}
 {{- end -}}
 {{- end -}}
+{{- /* NetworkPolicy egress must reach the namespace vault.address points to. Otherwise the injected
+     Vault Agents are blocked once the policy is programmed: k3s (kube-router) REJECTs, so they log
+     "connection refused" while Vault is healthy; vault-agent-init may still pass in the start-up window. */ -}}
+{{- if and .Values.networkPolicy.enabled .Values.networkPolicy.egress.enabled (regexMatch "^https?://[^./:]+\\.[^./:]+\\.svc([.:/]|$)" (toString $v.address)) -}}
+{{- $vns := regexReplaceAll "^https?://[^./:]+\\.([^./:]+)\\.svc.*$" (toString $v.address) "${1}" -}}
+{{- $peers := .Values.networkPolicy.egress.vault | default list -}}
+{{- $pinned := list -}}{{- $open := false -}}
+{{- range $peers -}}
+{{- $n := "" -}}
+{{- if and (kindIs "map" .) (not .ipBlock) (not .podSelector) -}}{{- $n = toString (get (((.namespaceSelector | default dict).matchLabels) | default dict) "kubernetes.io/metadata.name") -}}{{- end -}}
+{{- if $n -}}{{- $pinned = append $pinned $n -}}{{- else -}}{{- $open = true -}}{{- end -}}
+{{- end -}}
+{{- if and $peers (not $open) (not (has $vns $pinned)) -}}{{- fail (printf "networkPolicy.egress.vault allows only namespace(s) %s, but vault.address points to namespace %q: the Redis pods' Vault Agents would be blocked (k3s: \"connection refused\", other CNIs: timeout). Set networkPolicy.egress.vault: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: %s}}}]" (join "," $pinned) $vns $vns) -}}{{- end -}}
+{{- end -}}
 {{- $ctrs := list -}}{{- range ($sub.extraContainers | default list) -}}{{- $ctrs = append $ctrs (toString .name) -}}{{- end -}}
 {{- if not (has "acl-watch" $ctrs) -}}{{- fail "redis-ha.extraContainers must contain acl-watch (reports the rendered revision to the reload Job)" -}}{{- end -}}
 
@@ -680,6 +699,19 @@ SUBCHART context (.Values = redis-ha values, .Values.global shared).
 {{- fail "redis-ha.extraInitContainers contains dr-restore-* init containers but dr.restore.enabled is false (their ConfigMap would not exist)" -}}
 {{- end -}}
 
+{{- /* acl.devUser (DEV ONLY): one word, not an infra or catalog username, a password,
+     and rules that can neither change the login nor reach Sentinel's hello channel */ -}}
+{{- with .Values.acl.devUser -}}{{- if .enabled -}}
+{{- $du := toString .username -}}
+{{- if not (regexMatch "^[A-Za-z][A-Za-z0-9._-]{0,63}$" $du) -}}{{- fail (printf "acl.devUser.username %q: one word (letters, digits, . _ -), starting with a letter" $du) -}}{{- end -}}
+{{- if has $du (list "default" "acl-admin" "acl-revision" "exporter-user" "replica-user" "sentinel-user" "sentinel-peer" "backup-user" "haproxy-user") -}}{{- fail (printf "acl.devUser.username %q is reserved for an infrastructure user" $du) -}}{{- end -}}
+{{- if hasPrefix (printf "%s." $.Values.acl.usernamePrefix) $du -}}{{- fail (printf "acl.devUser.username %q: the prefix %s. is reserved for catalog (ServiceAccount) users" $du $.Values.acl.usernamePrefix) -}}{{- end -}}
+{{- if not (toString .password) -}}{{- fail "acl.devUser.enabled requires acl.devUser.password (DEV ONLY: it is stored in the values)" -}}{{- end -}}
+{{- range (splitList " " (include "redis-ha-secure.oneLine" .rules)) -}}
+{{- if or (has . (list "on" "off" "nopass" "resetpass" "reset" "allchannels")) (regexMatch "^[><#!]" .) -}}{{- fail (printf "acl.devUser.rules: token %q is not allowed (the chart sets the password and on/off; no allchannels)" .) -}}{{- end -}}
+{{- if and (hasPrefix "&" .) (not (regexMatch "^&[A-Za-z0-9]" .)) -}}{{- fail (printf "acl.devUser.rules: channel %q must start with a letter/digit (it could match __sentinel__:hello)" .) -}}{{- end -}}
+{{- end -}}
+{{- end -}}{{- end -}}
 {{- /* Catalog */ -}}
 {{- $seen := dict -}}
 {{- range $i, $u := (include "redis-ha-secure.appUsers" . | fromJsonArray) -}}

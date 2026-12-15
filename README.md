@@ -423,6 +423,27 @@ VAULT_ROOT_TOKEN=<token> vault/bootstrap.sh --namespace redis --release redis   
 ```
 The Kubernetes auth mount itself is normally configured by your platform already (token reviewer / issuer).
 
+### Developer login (DEV ONLY: `acl.devUser`)
+For a development environment only: one human login with a fixed username and password, e.g. for RedisInsight
+on a developer PC. Off by default; enable it in the dev values only, never in production.
+```yaml
+acl:
+  devUser:
+    enabled: true
+    password: devSaaS          # username defaults to "developer"
+```
+```bash
+kubectl -n <ns> port-forward svc/<fullname>-haproxy 6379:6379   # HAProxy always reaches the master
+# RedisInsight: 127.0.0.1:6379, username developer, the password above, no TLS
+```
+- Not a catalog (ServiceAccount) user: no Vault path, no NetworkPolicy/Linkerd access (port-forward needs none),
+  Redis nodes only. The cluster gets only the SHA-256 of the password (rendered into the ACL files); the plaintext
+  stays in the values and Helm's release Secret. Changing it = new value + deploy (no restarts).
+- Default `acl.devUser.rules`: every key, read/write, INFO, CONFIG GET, CLIENT LIST, SLOWLOG GET. No pub/sub
+  channels (Sentinel's `__sentinel__:hello`), no FLUSHALL/FLUSHDB, no admin commands. Rendering fails for an infra
+  or catalog-style username, a missing password, or rules with `allchannels`, `&*`, `>pass`, `nopass`, `on/off`.
+- Port-forward to a Redis **pod** instead of the HAProxy service and you may land on a replica (`READONLY` on writes).
+
 ### The `default` user
 **Why `default` is password-less and probe-only (accepted design decision).** In redis-ha 4.39.0 every built-in
 script (liveness/readiness/startup probes, the init container's master PING, the preStop failover hook,
@@ -544,7 +565,9 @@ helm upgrade --install redis charts/redis-ha-secure -n redis \
   --set vault.address=https://vault.example.internal:8200 --wait --timeout 20m
 ```
 Set `vault.address` (used by the build Job; plus `vault.caCert` for a private CA and `vault.namespace` for Vault
-Enterprise) and, if your Vault is not in namespace `vault`, `networkPolicy.egress.vault`. The chart targets
+Enterprise) and, if your Vault is not in namespace `vault`, `networkPolicy.egress.vault` (rendering fails when
+`vault.address` is an in-cluster Service of another namespace: the blocked Vault Agents would log `connection
+refused` on k3s, whose kube-router rejects, and time out elsewhere, with a healthy Vault). The chart targets
 **fresh installs** (and in-place upgrades of its own 1.x releases); it has no data-migration tooling. **Argo CD:** point an Application at
 `charts/redis-ha-secure` with these value files. Helm hooks map to PreSync (build) and PostSync (reload).
 No Secret objects exist, so there is nothing for Argo to diff or prune. Helm itself stores its release

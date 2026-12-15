@@ -69,6 +69,14 @@ check "legacy cleanup Job renders (no-op on fresh installs)" grep -q "name: ${FU
 check "Linkerd clients derived from aclUsers" bash -c "grep -A20 'kind: MeshTLSAuthentication' '$y' | grep -q 'namespace: reporting'"
 check "NetworkPolicy allows the catalog namespaces + Vault egress" bash -c "grep -q 'kubernetes.io/metadata.name: orders' '$y' && grep -q 'kubernetes.io/metadata.name: reporting' '$y' && grep -q 'port: 8200' '$y'"
 check "no secret material rendered (no plaintext password keys)" bash -c "! grep -qiE '^\s+(password|default-password|masterauth)\s*:\s*\S' '$y'"
+check "acl.devUser off by default (no fixed user rendered)" bash -c "! grep -qP '^\s*fixed\t' '$y'"
+d="$OUT/devuser.yaml"
+if helm template "$RELEASE" "$CHART" -n "$NS" "${args[@]}" --set acl.devUser.enabled=true --set acl.devUser.password=devSaaS >"$d" 2>"$OUT/err"; then
+  check "acl.devUser: fixed user 'developer' with the SHA-256 of the password, Redis only, no plaintext" bash -c "grep -qP 'fixed\tredis\tdeveloper\t#$(printf devSaaS | sha256sum | cut -d' ' -f1)\tresetkeys ~\* resetchannels -@all ' '$d' && ! grep -q 'devSaaS' '$d' && ! grep -qP 'fixed\tsentinel' '$d'"
+  check "acl.devUser: still no Kubernetes Secret" no_secrets "$d"
+else
+  bad "helm template with acl.devUser: $(cat "$OUT/err")"
+fi
 check "no dynamic-namespace ClusterRole without projects.*.dynamicNamespaces" bash -c "! grep -q '^kind: ClusterRole\$' '$y'"
 
 info "GitOps project files (projects: static + dynamicNamespaces)"
@@ -135,6 +143,12 @@ neg "Vault token audience mismatch rejected" --set vault.auth.audience=other
 neg "Vault Agent ConfigMap name mismatch rejected" --set vault.agent.configMapName=other
 neg "extra container referencing a Kubernetes Secret rejected" --set 'redis-ha.extraContainers[0].name=x' --set 'redis-ha.extraContainers[0].env[0].name=P' --set 'redis-ha.extraContainers[0].env[0].valueFrom.secretKeyRef.name=s' --set 'redis-ha.extraContainers[0].env[0].valueFrom.secretKeyRef.key=k'
 neg "non-URL vault.address rejected" --set vault.address=vault:8200
+neg "acl.devUser without a password rejected" --set acl.devUser.enabled=true
+neg "acl.devUser with an infrastructure username rejected" --set acl.devUser.enabled=true --set acl.devUser.password=x --set acl.devUser.username=acl-admin
+neg "acl.devUser with a catalog-style username rejected" --set acl.devUser.enabled=true --set acl.devUser.password=x --set acl.devUser.username=system.serviceaccount.a.b
+neg "acl.devUser rules with allchannels rejected" --set acl.devUser.enabled=true --set acl.devUser.password=x --set 'acl.devUser.rules=~* allchannels +@all'
+neg "acl.devUser rules that add a password rejected" --set acl.devUser.enabled=true --set acl.devUser.password=x --set 'acl.devUser.rules=~* >other +@read'
+neg "NetworkPolicy egress that does not reach the Vault namespace of vault.address rejected" --set vault.address=http://vault.infra-vault.svc:8200
 neg "quorum below majority rejected" --set 'redis-ha.sentinel.quorum=1'
 HAPF=(-f "$CHART/values-haproxy.yaml")
 neg "HAProxy checkFall 1 rejected (shutdown-sessions would drop clients on one slow check)" "${HAPF[@]}" --set redis-ha.haproxy.checkFall=1
